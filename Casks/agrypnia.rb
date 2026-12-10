@@ -1,8 +1,8 @@
 # frozen_string_literal: true
 
 cask "agrypnia" do
-  version "1.3.1"
-  sha256 "38a297850afe2c6f28e8191b9afaa6f641c4096fcd72b5c5abf547a6f9ba92e8"
+  version "1.3.2"
+  sha256 "a2db490436d27c1f851b27e9e8a5df6c3e1be4e99123e189cf896d425c3cd2fc"
 
   url "https://github.com/AotianNeo/Agrypnia/releases/download/v#{version}/Agrypnia-#{version}.zip"
   name "Agrypnia"

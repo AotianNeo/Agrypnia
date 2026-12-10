@@ -47,6 +47,7 @@ typedef CGError (*CGSConfigureDisplayEnabled_fn)(
 typedef CGError (*CGSGetDisplayList_fn)(
     uint32_t maxDisplays, CGDirectDisplayID *displays, uint32_t *count);
 typedef CGError (*SLSDetectDisplays_fn)(void);
+typedef CFDictionaryRef (*CoreDisplay_DisplayCreateInfoDictionary_fn)(CGDirectDisplayID display);
 
 static CGSConfigureDisplayEnabled_fn resolve_cgs_configure_display_enabled(void) {
     static CGSConfigureDisplayEnabled_fn fn = NULL;
@@ -88,6 +89,42 @@ static SLSDetectDisplays_fn resolve_sls_detect_displays(void) {
         }
     });
     return fn;
+}
+
+static CoreDisplay_DisplayCreateInfoDictionary_fn resolve_coredisplay_info(void) {
+    static CoreDisplay_DisplayCreateInfoDictionary_fn fn = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        void *cd = dlopen("/System/Library/Frameworks/CoreDisplay.framework/CoreDisplay", RTLD_NOW);
+        if (cd) {
+            fn = (CoreDisplay_DisplayCreateInfoDictionary_fn)dlsym(
+                cd, "CoreDisplay_DisplayCreateInfoDictionary");
+        }
+    });
+    return fn;
+}
+
+/* Returns true for macOS's internal headless placeholder display
+ * (vendor='unkn' 0x756e6b6e, model='virt' 0x76697274, or unnamed virtual device)
+ * that WindowServer creates temporarily when closed with zero displays. */
+static bool is_macos_headless_placeholder(CGDirectDisplayID d) {
+    if (CGDisplayVendorNumber(d) == 0x756e6b6eU &&
+        CGDisplayModelNumber(d) == 0x76697274U) {
+        return true;
+    }
+    CoreDisplay_DisplayCreateInfoDictionary_fn infoFn = resolve_coredisplay_info();
+    if (infoFn) {
+        NSDictionary *info = CFBridgingRelease(infoFn(d));
+        if ([info isKindOfClass:[NSDictionary class]] &&
+            [info[@"kCGDisplayIsVirtualDevice"] boolValue]) {
+            NSDictionary *names = info[@"DisplayProductName"];
+            NSString *en = [names isKindOfClass:[NSDictionary class]] ? names[@"en_US"] : nil;
+            if (!en || en.length == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 int agrypnia_vdisp_force_restore_builtin(uint32_t *out_last_display_id) {
@@ -313,7 +350,7 @@ static void on_cg_display_reconfig(CGDirectDisplayID display,
                 }
                 CGDisplayModeRelease(curMode);
             }
-        } else {
+        } else if (!is_macos_headless_placeholder(d)) {
             extFound = true;
         }
     }

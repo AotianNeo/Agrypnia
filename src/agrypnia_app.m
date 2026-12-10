@@ -759,7 +759,7 @@ static void on_core_log_trampoline(const char *ts, const char *msg, void *ctx) {
     self.brandLabel.frame = NSMakeRect(pad + 34.0, headerY + 7.0, 108.0, 18.0);
     [vev addSubview:self.brandLabel];
 
-    self.verBadge = [self makeLabel:@"v1.3.1" size:9.2 weight:NSFontWeightMedium color:[NSColor controlAccentColor]];
+    self.verBadge = [self makeLabel:@"v1.3.2" size:9.2 weight:NSFontWeightMedium color:[NSColor controlAccentColor]];
     self.verBadge.font = [NSFont monospacedSystemFontOfSize:9.2 weight:NSFontWeightMedium];
     self.verBadge.alignment = NSTextAlignmentCenter;
     self.verBadge.wantsLayer = YES;
