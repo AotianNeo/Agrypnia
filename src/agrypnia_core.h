@@ -28,7 +28,7 @@
 extern "C" {
 #endif
 
-#define AGRYPNIA_VERSION "1.1.0"
+#define AGRYPNIA_VERSION "1.2.0"
 
 typedef enum {
     AGRYPNIA_PHASE_PAUSED = 0,
@@ -59,7 +59,8 @@ typedef struct {
     bool sleep_disabled;    /* IOPMrootDomain::SleepDisabled (always false) */
     bool desktop_mode;      /* IOPMrootDomain::DesktopMode */
     uint32_t sys_caps;      /* Raw IOPMrootDomain::System Capabilities bitmask */
-    bool holding_assertion; /* True if this process owns PreventSystemSleep(AppliesOnLidClose=1) */
+    bool holding_assertion; /* True if this process owns PreventSystemSleep(AppliesOnLidClose=1 or fallback) */
+    bool using_lid_entitlement; /* True if AppliesOnLidClose=1 was accepted by powerd (SIP/AMFI off) */
     IOPMAssertionID assertion_id;
     bool holding_network;   /* True if this process owns NetworkClientActive */
     IOPMAssertionID network_assertion_id;

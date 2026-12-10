@@ -32,8 +32,9 @@
 #define KEY_ASSERT_PID                CFSTR("AssertPID")
 
 #define TYPE_NETWORK_CLIENT_ACTIVE    CFSTR("NetworkClientActive")
-#define ASSERTION_NAME_LID            CFSTR("Agrypnia: AC closed-lid & DarkWake vigil")
-#define ASSERTION_NAME_NET            CFSTR("Agrypnia: DarkWake network keep-alive")
+#define ASSERTION_NAME_LID            CFSTR("Agrypnia: AC closed-lid vigil")
+#define ASSERTION_NAME_NET            CFSTR("Agrypnia: AC wake network keep-alive")
+#define ASSERTION_NAME_WAKE           CFSTR("Agrypnia: promote AC wake to FullWake")
 
 #ifdef kIOMainPortDefault
 #define AGRYPNIA_IO_PORT kIOMainPortDefault
@@ -59,7 +60,12 @@ static io_object_t g_batt_notif = IO_OBJECT_NULL;
 static CFRunLoopSourceRef g_ps_source = NULL;
 
 static IOPMAssertionID g_assertion_id = kIOPMNullAssertionID;
+static bool g_using_lid_entitlement = false;
 static IOPMAssertionID g_network_assertion_id = kIOPMNullAssertionID;
+static IOPMAssertionID g_wake_activity_id = kIOPMNullAssertionID;
+static CFAbsoluteTime g_last_promote_ts = 0;
+static CFRunLoopTimerRef g_promote_poll_timer = NULL;
+static int g_promote_poll_ticks = 0;
 static IOReturn g_last_error = kIOReturnSuccess;
 
 static CFRunLoopTimerRef g_ac_grace_timer = NULL;
@@ -270,7 +276,7 @@ static bool find_external_lid_assertion(int *out_pid, char *out_name, size_t nam
 /* powerd Assertion Management (AppliesOnLidClose + DarkWake Network)         */
 /* -------------------------------------------------------------------------- */
 
-static IOReturn create_lid_assertion(IOPMAssertionID *out_id) {
+static IOReturn create_lid_assertion(IOPMAssertionID *out_id, bool *out_used_lid_prop) {
     CFMutableDictionaryRef props = CFDictionaryCreateMutable(
         kCFAllocatorDefault, 0,
         &kCFTypeDictionaryKeyCallBacks,
@@ -289,6 +295,23 @@ static IOReturn create_lid_assertion(IOPMAssertionID *out_id) {
 
     if (ret == kIOReturnSuccess) {
         *out_id = aid;
+        if (out_used_lid_prop) *out_used_lid_prop = true;
+        return ret;
+    }
+
+    /* Graceful SIP-enabled fallback: hold standard PreventSystemSleep while
+     * closed-lid CGVirtualDisplay drives native DesktopMode = 1 in GUI mode. */
+    if (ret == kIOReturnNotPrivileged) {
+        IOReturn fb = IOPMAssertionCreateWithName(
+            kIOPMAssertionTypePreventSystemSleep,
+            kIOPMAssertionLevelOn,
+            ASSERTION_NAME_LID,
+            &aid);
+        if (fb == kIOReturnSuccess) {
+            *out_id = aid;
+            if (out_used_lid_prop) *out_used_lid_prop = false;
+            return fb;
+        }
     }
     return ret;
 }
@@ -369,16 +392,17 @@ static void ensure_assertions_held(const char *reason) {
         }
 
         IOPMAssertionID aid = kIOPMNullAssertionID;
-        IOReturn ret = create_lid_assertion(&aid);
+        bool used_lid = false;
+        IOReturn ret = create_lid_assertion(&aid, &used_lid);
         g_last_error = ret;
         if (ret == kIOReturnSuccess) {
             g_assertion_id = aid;
-            core_log(false, "Vigil armed — AppliesOnLidClose #%u [%s]", aid, reason);
-        } else if (ret == kIOReturnNotPrivileged) {
-            core_log(false,
-                     "Denied (0x%x): requires com.apple.private.iokit.assertonlidclose + SIP/AMFI off",
-                     ret);
-            return;
+            g_using_lid_entitlement = used_lid;
+            if (used_lid) {
+                core_log(false, "Vigil armed — AppliesOnLidClose #%u [%s]", aid, reason);
+            } else {
+                core_log(false, "Vigil armed (SIP-safe DesktopMode) — PreventSleep #%u [%s]", aid, reason);
+            }
         } else {
             core_log(false, "IOPMAssertionCreateWithProperties failed: 0x%x", ret);
             return;
@@ -388,14 +412,76 @@ static void ensure_assertions_held(const char *reason) {
     ensure_network_assertion_held(reason);
 }
 
+static void cancel_timer(CFRunLoopTimerRef *timer_ptr);
+static void evaluate_policy(const char *trigger);
+
+static void cancel_promote_poll_timer(void) {
+    cancel_timer(&g_promote_poll_timer);
+    g_promote_poll_ticks = 0;
+}
+
+static void on_promote_poll_tick(CFRunLoopTimerRef timer, void *info) {
+    (void)timer;
+    (void)info;
+    g_promote_poll_ticks++;
+    uint32_t caps = read_system_capabilities();
+    bool dw = is_dark_wake(caps);
+    bool ac = is_ac_attached();
+    bool closed = is_lid_closed();
+
+    if (!dw || !ac || !closed || g_promote_poll_ticks >= 16) {
+        cancel_promote_poll_timer();
+        evaluate_policy(dw ? "promote-timeout" : "fullwake-ready");
+        return;
+    }
+
+    /* Re-issue UserActivity once DesktopMode=1 settles (~250ms after lid close
+     * or USB-C_plug DarkWake) so powerd's canSustainFullWake() always passes. */
+    if (g_promote_poll_ticks == 2 || g_promote_poll_ticks == 6) {
+        IOReturn ret = IOPMAssertionDeclareUserActivity(
+            ASSERTION_NAME_WAKE, kIOPMUserActiveLocal, &g_wake_activity_id);
+        core_log(true, "Retry FullWake promotion tick=%d (id=%u ret=0x%x dm=%d)",
+                 g_promote_poll_ticks, g_wake_activity_id, ret, is_desktop_mode());
+    }
+}
+
+static void promote_darkwake_to_fullwake(const char *reason) {
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - g_last_promote_ts >= 1.5) {
+        g_last_promote_ts = now;
+        /* Runs AFTER AppliesOnLidClose / DesktopMode is armed so powerd's
+         * canSustainFullWake() permits immediate DarkWake -> FullWake. */
+        IOReturn ret = IOPMAssertionDeclareUserActivity(
+            ASSERTION_NAME_WAKE, kIOPMUserActiveLocal, &g_wake_activity_id);
+        core_log(false, "DarkWake on AC -> promoting FullWake (id=%u ret=0x%x) [%s]",
+                 g_wake_activity_id, ret, reason);
+    }
+
+    if (g_promote_poll_timer == NULL) {
+        g_promote_poll_ticks = 0;
+        g_promote_poll_timer = CFRunLoopTimerCreate(
+            kCFAllocatorDefault, now + 0.25, 0.25, 0, 0, on_promote_poll_tick, NULL);
+        if (g_promote_poll_timer) {
+            CFRunLoopAddTimer(CFRunLoopGetCurrent(), g_promote_poll_timer, kCFRunLoopDefaultMode);
+        }
+    }
+}
+
 static void release_all_assertions(const char *reason) {
+    cancel_promote_poll_timer();
+    if (g_wake_activity_id != kIOPMNullAssertionID) {
+        IOPMAssertionRelease(g_wake_activity_id);
+        g_wake_activity_id = kIOPMNullAssertionID;
+    }
     release_network_assertion(reason);
     if (g_assertion_id == kIOPMNullAssertionID) {
+        g_using_lid_entitlement = false;
         return;
     }
     IOPMAssertionID old_id = g_assertion_id;
     IOReturn ret = IOPMAssertionRelease(old_id);
     g_assertion_id = kIOPMNullAssertionID;
+    g_using_lid_entitlement = false;
     core_log(false, "Vigil released — assertion #%u (ret=0x%x) [%s]", old_id, ret, reason);
 }
 
@@ -422,6 +508,7 @@ void agrypnia_query_snapshot(agrypnia_snapshot_t *out_snap) {
     read_io_bool_prop(g_root_domain, KEY_SLEEP_DISABLED, &out_snap->sleep_disabled);
 
     out_snap->holding_assertion = (g_assertion_id != kIOPMNullAssertionID);
+    out_snap->using_lid_entitlement = g_using_lid_entitlement;
     out_snap->assertion_id = g_assertion_id;
     out_snap->holding_network = (g_network_assertion_id != kIOPMNullAssertionID);
     out_snap->network_assertion_id = g_network_assertion_id;
@@ -556,10 +643,17 @@ static void evaluate_policy(const char *trigger) {
     if (ac) {
         cancel_ac_grace_timers();
         ensure_assertions_held(trigger);
+        if (closed && dw &&
+            (g_assertion_id != kIOPMNullAssertionID || find_external_lid_assertion(NULL, NULL, 0))) {
+            promote_darkwake_to_fullwake(trigger);
+        } else {
+            cancel_promote_poll_timer();
+        }
     } else if (!closed) {
         cancel_ac_grace_timers();
         release_all_assertions("battery-lid-open");
     } else {
+        cancel_promote_poll_timer();
         /* Battery + Lid Closed: immediate native kernel sleep unless GaN debounce > 0 */
         if (g_assertion_id != kIOPMNullAssertionID) {
             if (g_cfg.ac_grace_sec > 0) {
@@ -783,10 +877,11 @@ agrypnia_check_result_t agrypnia_run_self_check(void) {
     memset(&res, 0, sizeof(res));
 
     IOPMAssertionID aid = kIOPMNullAssertionID;
-    res.powerd_ret = create_lid_assertion(&aid);
-    res.powerd_ok = (res.powerd_ret == kIOReturnSuccess);
+    bool used_lid = false;
+    res.powerd_ret = create_lid_assertion(&aid, &used_lid);
+    res.powerd_ok = (res.powerd_ret == kIOReturnSuccess && used_lid);
     res.test_assertion_id = aid;
-    if (res.powerd_ok) {
+    if (res.powerd_ret == kIOReturnSuccess) {
         IOPMAssertionRelease(aid);
     }
 
@@ -840,21 +935,19 @@ int agrypnia_cli_status(void) {
 int agrypnia_cli_check(void) {
     printf("Agrypnia %s — self-check\n", AGRYPNIA_VERSION);
     agrypnia_check_result_t r = agrypnia_run_self_check();
-    if (!r.powerd_ok) {
-        fprintf(stderr, "  [FAIL] IOPMAssertionCreateWithProperties(AppliesOnLidClose=1) failed: 0x%x\n",
-                r.powerd_ret);
-        if (r.powerd_ret == kIOReturnNotPrivileged) {
-            fprintf(stderr,
-                    "         Ensure the binary is signed with entitlements.plist\n"
-                    "         (com.apple.private.iokit.assertonlidclose) with SIP disabled and\n"
-                    "         boot-arg amfi_get_out_of_my_way=1.\n");
-        }
+    if (r.powerd_ok) {
+        printf("  [OK]   powerd accepted PreventSystemSleep + AppliesOnLidClose=1 (id=%u)\n",
+               r.test_assertion_id);
+    } else if (r.powerd_ret == kIOReturnSuccess) {
+        printf("  [OK]   SIP-enabled mode: standard PreventSystemSleep active (id=%u)\n",
+               r.test_assertion_id);
+        printf("  [INFO] Closed-lid DesktopMode works in GUI app; disable SIP only for pre-login --daemon\n");
+    } else {
+        fprintf(stderr, "  [FAIL] IOPMAssertionCreateWithProperties failed: 0x%x\n", r.powerd_ret);
         return 1;
     }
 
-    printf("  [OK]   powerd accepted PreventSystemSleep + AppliesOnLidClose=1 (id=%u)\n",
-           r.test_assertion_id);
-    printf("  [%s]   DarkWake NetworkClientActive assertion (ret=0x%x)\n",
+    printf("  [%s]   AC wake NetworkClientActive assertion (ret=0x%x)\n",
            r.network_ok ? "OK" : "WARN", r.network_ret);
     if (r.sleep_disabled_warn) {
         printf("  [WARN] Global SleepDisabled is Yes; run 'sudo pmset -a disablesleep 0'\n");

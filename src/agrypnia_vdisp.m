@@ -379,16 +379,32 @@ static void on_cg_display_reconfig(CGDirectDisplayID display,
     }
 
     if (self.canDisconnect && self.builtinDisplayID != kCGNullDirectDisplay) {
-        CGError err = kCGErrorSuccess;
-        if ([self setBuiltinDisplayEnabled:false
-                                makeOrigin:self.virtualDisplayID
-                                    outErr:&err]) {
-            self.builtinDisconnected = true;
-            [self emitLog:[NSString stringWithFormat:@"Virtual %ux%u@2x online (0x%x) · panel 0x%x OFF",
-                           self.virtualW, self.virtualH, self.virtualDisplayID, self.builtinDisplayID]];
+        /* With CGVirtualDisplay online and lid closed, WindowServer/IOMFB enters
+         * native Clamshell DesktopMode (DesktopMode=1) and powers off display_id=1
+         * automatically. Only invoke CGSConfigureDisplayEnabled(false) if the
+         * built-in display is STILL online after 400ms (belt-and-suspenders). */
+        if (!CGDisplayIsOnline(self.builtinDisplayID) || CGDisplayIsAsleep(self.builtinDisplayID)) {
+            [self emitLog:[NSString stringWithFormat:@"Virtual %ux%u@2x online (0x%x) · IOMFB panel OFF",
+                           self.virtualW, self.virtualH, self.virtualDisplayID]];
+        } else if (attempt < 4) {
+            __weak typeof(self) weakSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC)),
+                           dispatch_get_main_queue(), ^{
+                [weakSelf waitForVirtualOnlineAndDisconnect:gen attempt:(attempt + 1)];
+            });
+            return;
         } else {
-            [self emitLog:[NSString stringWithFormat:@"Virtual %ux%u@2x online (0x%x) · disconnect err=%d",
-                           self.virtualW, self.virtualH, self.virtualDisplayID, (int)err]];
+            CGError err = kCGErrorSuccess;
+            if ([self setBuiltinDisplayEnabled:false
+                                    makeOrigin:self.virtualDisplayID
+                                        outErr:&err]) {
+                self.builtinDisconnected = true;
+                [self emitLog:[NSString stringWithFormat:@"Virtual %ux%u@2x online (0x%x) · panel 0x%x OFF",
+                               self.virtualW, self.virtualH, self.virtualDisplayID, self.builtinDisplayID]];
+            } else {
+                [self emitLog:[NSString stringWithFormat:@"Virtual %ux%u@2x online (0x%x) · disconnect err=%d",
+                               self.virtualW, self.virtualH, self.virtualDisplayID, (int)err]];
+            }
         }
     } else {
         [self emitLog:[NSString stringWithFormat:@"Virtual %ux%u@2x online (0x%x)",
@@ -668,14 +684,6 @@ static void on_cg_display_reconfig(CGDirectDisplayID display,
         return;
     }
 
-    /* Never touch CoreGraphics/WindowServer while in DarkWake (display hardware OFF) */
-    if (snap.dark_wake) {
-        if (self.virtualDisplay || self.builtinDisconnected) {
-            [self teardownImmediate:@"darkwake"];
-        }
-        return;
-    }
-
     /* Lid open: clear any recovery lockout, smoothly re-enable built-in, then drop virtual */
     if (!snap.lid_closed) {
         self.recoveryLockout = false;
@@ -695,24 +703,27 @@ static void on_cg_display_reconfig(CGDirectDisplayID display,
         return;
     }
 
-    /* During transient GaN PD debounce, keep an already-active virtual display alive
-     * so remote sessions do not blink on 1-second multi-port renegotiations. */
-    if (snap.phase == AGRYPNIA_PHASE_PD_DEBOUNCE) {
+    /* User explicitly paused vigil */
+    if (snap.phase == AGRYPNIA_PHASE_PAUSED) {
+        if (self.virtualDisplay || self.builtinDisconnected) {
+            [self teardownImmediate:@"vigil-paused"];
+        }
         return;
     }
 
-    bool vigilEffective = (snap.holding_assertion || snap.external_assertion);
-    bool wantActive = (vigilEffective &&
-                       snap.ac_attached &&
-                       snap.lid_closed &&
-                       !snap.dark_wake &&
-                       snap.phase != AGRYPNIA_PHASE_PAUSED &&
-                       snap.phase != AGRYPNIA_PHASE_ENTITLEMENT_ERROR);
+    /* Keep an already-active virtual display alive across closed-lid AC unplug
+     * and brief DarkWake transitions: WindowServer sets DesktopModeAppliesOnBatteryPower=0
+     * so battery sleep proceeds cleanly with zero 10s WindowServer sleep delay, and
+     * re-plugging AC wakes into FullWake in ~8ms with DesktopMode=1 already armed. */
+    if (self.virtualDisplay != nil) {
+        return;
+    }
 
-    if (wantActive) {
+    /* Spin up virtual display immediately on closed-lid + AC (even during brief
+     * initial DarkWake transition so WindowServer sets DesktopMode=1 right away). */
+    bool vigilEffective = (snap.holding_assertion || snap.external_assertion);
+    if (vigilEffective && snap.ac_attached && snap.lid_closed) {
         [self activateVirtualDisplay];
-    } else if (self.virtualDisplay || self.builtinDisconnected) {
-        [self teardownImmediate:snap.ac_attached ? @"vigil-paused" : @"ac-unplugged"];
     }
 }
 

@@ -1,5 +1,5 @@
 CC         := clang
-VERSION    := 1.1.0
+VERSION    := 1.2.0
 ARCHFLAGS  ?= -arch arm64 -arch x86_64
 CFLAGS     := -O2 -std=c11 $(ARCHFLAGS) -Wall -Wextra -Werror -Wpedantic
 OBJCFLAGS  := -O2 -fobjc-arc $(ARCHFLAGS) -Wall -Wextra -Werror

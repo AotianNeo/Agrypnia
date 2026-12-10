@@ -82,7 +82,7 @@ static NSString *phase_title(agrypnia_phase_t p, int grace_rem) {
     switch (p) {
         case AGRYPNIA_PHASE_VIGIL_ARMED:       return @"VIGIL ARMED";
         case AGRYPNIA_PHASE_VIGIL_CLOSED:      return @"CLOSED · LUCID";
-        case AGRYPNIA_PHASE_VIGIL_DARKWAKE:    return @"DARKWAKE · LUCID";
+        case AGRYPNIA_PHASE_VIGIL_DARKWAKE:    return @"PROMOTING WAKE";
         case AGRYPNIA_PHASE_EXTERNAL_DAEMON:   return @"DAEMON VIGIL";
         case AGRYPNIA_PHASE_PD_DEBOUNCE:       return [NSString stringWithFormat:@"PD DEBOUNCE · %ds", grace_rem];
         case AGRYPNIA_PHASE_STANDBY_BATTERY:   return @"BATTERY STANDBY";
@@ -357,9 +357,13 @@ static NSImage *make_menubar_icon(agrypnia_phase_t phase) {
 
     NSString *midLine = nil;
     if (self.snap.holding_assertion) {
-        midLine = self.snap.holding_network
-            ? [NSString stringWithFormat:@"powerd #%u · NetAcc #%u", self.snap.assertion_id, self.snap.network_assertion_id]
-            : [NSString stringWithFormat:@"powerd #%u · AppliesOnLidClose", self.snap.assertion_id];
+        if (!self.snap.using_lid_entitlement) {
+            midLine = [NSString stringWithFormat:@"SIP-safe #%u · DesktopMode", self.snap.assertion_id];
+        } else {
+            midLine = self.snap.holding_network
+                ? [NSString stringWithFormat:@"powerd #%u · NetAcc #%u", self.snap.assertion_id, self.snap.network_assertion_id]
+                : [NSString stringWithFormat:@"powerd #%u · AppliesOnLidClose", self.snap.assertion_id];
+        }
     } else if (self.snap.external_assertion) {
         midLine = [NSString stringWithFormat:@"Daemon pid=%d · AppliesOnLidClose", self.snap.external_pid];
     } else if (self.snap.phase == AGRYPNIA_PHASE_ENTITLEMENT_ERROR) {
@@ -380,11 +384,10 @@ static NSImage *make_menubar_icon(agrypnia_phase_t phase) {
     if (self.snap.sleep_disabled) {
         subLine = @"WARNING: Global SleepDisabled=1";
     } else if (self.snap.dark_wake) {
-        subLine = @"DarkWake active · Display hardware OFF";
+        subLine = @"Promoting FullWake for virtual display...";
     } else if (self.vdispStatus.active) {
-        subLine = [NSString stringWithFormat:@"Virtual %ux%u@2x · %s",
-                   self.vdispStatus.width, self.vdispStatus.height,
-                   self.vdispStatus.builtin_disconnected ? "Built-in panel OFF" : "Remote ready"];
+        subLine = [NSString stringWithFormat:@"Virtual %ux%u@2x · Built-in panel OFF",
+                   self.vdispStatus.width, self.vdispStatus.height];
     } else {
         subLine = @"SleepDisabled=0 · Native sleep & panel";
     }
@@ -795,7 +798,7 @@ static void on_core_log_trampoline(const char *ts, const char *msg, void *ctx) {
     self.brandLabel.frame = NSMakeRect(pad + 34.0, headerY + 7.0, 108.0, 18.0);
     [vev addSubview:self.brandLabel];
 
-    self.verBadge = [self makeLabel:@"v1.1.0" size:9.2 weight:NSFontWeightMedium color:[NSColor controlAccentColor]];
+    self.verBadge = [self makeLabel:@"v1.2.0" size:9.2 weight:NSFontWeightMedium color:[NSColor controlAccentColor]];
     self.verBadge.font = [NSFont monospacedSystemFontOfSize:9.2 weight:NSFontWeightMedium];
     self.verBadge.alignment = NSTextAlignmentCenter;
     self.verBadge.wantsLayer = YES;
@@ -871,8 +874,8 @@ static void on_core_log_trampoline(const char *ts, const char *msg, void *ctx) {
     self.div1.wantsLayer = YES;
     [ctrlBox addSubview:self.div1];
 
-    /* Row 2: DarkWake Network Keep-Alive */
-    NSTextField *r1Lbl = [self makeLabel:@"DarkWake Network" size:11.5 weight:NSFontWeightMedium color:[NSColor labelColor]];
+    /* Row 2: AC Wake Network Keep-Alive */
+    NSTextField *r1Lbl = [self makeLabel:@"AC Wake Network" size:11.5 weight:NSFontWeightMedium color:[NSColor labelColor]];
     r1Lbl.frame = NSMakeRect(12.0, ctrlH - 67.0, 160.0, 16.0);
     [ctrlBox addSubview:r1Lbl];
 
@@ -1180,8 +1183,12 @@ static void on_core_log_trampoline(const char *ts, const char *msg, void *ctx) {
 
 - (void)onSystemWillSleep:(NSNotification *)note {
     (void)note;
-    /* Synchronously restore built-in panel and drop virtual display before XNU suspends */
-    [self.vdispController teardownImmediate:@"system-will-sleep"];
+    /* Do NOT call CoreGraphics display reconfiguration synchronously during
+     * NSWorkspaceWillSleepNotification: WindowServer is already suspending and
+     * synchronous CGCompleteDisplayConfiguration stalls sleep for ~10s.
+     * Keeping CGVirtualDisplay across closed-lid sleep is safe because
+     * DesktopModeAppliesOnBatteryPower=0 lets XNU sleep cleanly on battery,
+     * and IOMFB natively powers display_id=1 back on when the lid opens. */
 }
 
 - (void)onSystemDidWake:(NSNotification *)note {
@@ -1244,14 +1251,13 @@ static void on_core_log_trampoline(const char *ts, const char *msg, void *ctx) {
 
     /* Tile 4: Display / Wake Mode */
     if (s.dark_wake) {
-        self.tileWake.value = @"DarkWake";
-        self.tileWake.caption = [NSString stringWithFormat:@"Display OFF · 0x%x", s.sys_caps];
+        self.tileWake.value = @"Promoting";
+        self.tileWake.caption = [NSString stringWithFormat:@"DarkWake -> Full · 0x%x", s.sys_caps];
         self.tileWake.dotPhase = AGRYPNIA_PHASE_VIGIL_DARKWAKE;
     } else if (vs.active) {
-        self.tileWake.value = vs.builtin_disconnected ? @"Virtual · OFF" : @"Virtual 2x";
-        self.tileWake.caption = [NSString stringWithFormat:@"%ux%u · %s",
-                                 vs.width, vs.height,
-                                 vs.builtin_disconnected ? "Panel OFF" : "HiDPI"];
+        self.tileWake.value = @"Virtual · OFF";
+        self.tileWake.caption = [NSString stringWithFormat:@"%ux%u · Panel OFF",
+                                 vs.width, vs.height];
         self.tileWake.dotPhase = AGRYPNIA_PHASE_VIGIL_CLOSED;
     } else if (vs.has_physical_external) {
         self.tileWake.value = @"External";
@@ -1396,6 +1402,10 @@ static void on_core_log_trampoline(const char *ts, const char *msg, void *ctx) {
         [wsnc addObserver:self
                  selector:@selector(onSystemDidWake:)
                      name:NSWorkspaceDidWakeNotification
+                   object:nil];
+        [wsnc addObserver:self
+                 selector:@selector(onSystemDidWake:)
+                     name:NSWorkspaceScreensDidWakeNotification
                    object:nil];
 
         /* Guarantee built-in display restoration even on SIGTERM / SIGINT (e.g. killall) */

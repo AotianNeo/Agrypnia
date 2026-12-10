@@ -19,7 +19,7 @@
 
 ---
 
-> ***Agrypnia*** (*Greek ἀγρυπνία* — intentional, lucid wakefulness through darkness): keep your MacBook's silicon awake beneath a closed lid on AC power, wake cleanly into DarkWake on AC plug with the panel off, isolate Remote Desktop onto an on-demand HiDPI virtual display so the closed screen never lights up, and sleep natively on battery.
+> ***Agrypnia*** (*Greek ἀγρυπνία* — intentional, lucid wakefulness through darkness): keep your MacBook's silicon awake beneath a closed lid on AC power, automatically promote AC-plug wake into FullWake with an on-demand HiDPI virtual display pre-mounted while keeping the built-in panel physically OFF, and sleep natively on battery.
 
 <p align="center">
   <img src="assets/preview-light.png" width="340" alt="Agrypnia Light Appearance" />
@@ -35,7 +35,7 @@ Every conventional workaround for keeping a MacBook awake with the lid closed on
 
 | Mechanism | Global `SleepDisabled` | DarkWake AC-Plug Wake | Remote Desktop Keeps Closed Panel OFF | Crash / `SIGKILL` Safety | Closed-Lid Unplug Sleep |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **`Agrypnia` (`AppliesOnLidClose` + On-Demand Virtual Display)** | **Always `0`** | **Yes (`NetAcc`, panel OFF)** | **Yes (on-demand HiDPI virtual display)** | **Auto-reclaimed in ms** | **Native XNU kernel replay** |
+| **`Agrypnia` (`AppliesOnLidClose` + Auto-FullWake Virtual Display)** | **Always `0`** | **Instant FullWake + Virtual Display** | **Yes (pre-mounted HiDPI virtual display)** | **Auto-reclaimed in ms** | **Native XNU kernel replay** |
 | `pmset -a disablesleep 1/0` scripts | Locked to `1` (kills manual sleep) | No | No (HID lights closed panel) | Permanently stuck disabled | Requires manual `pmset sleepnow` |
 | Always-on dummy display utilities | `0` | N/A | Leaves phantom display when lid is open | Session config persists | Native |
 | Direct `RootDomainUserClient` selector `12` | `0` | Overwritten by `powerd` | No | Mask leaked on crash | Native XNU replay |
@@ -60,13 +60,13 @@ bool IOPMrootDomain::shouldSleepOnClamshellClosed(void) {
 - When AC is removed while closed, releasing the assertion drops `clamshellSleepDisableMask` back to `0`, causing XNU `setClamShellSleepDisable()` to replay `kLocalEvalClamshellCommand` and sleep natively in-kernel.
 - If `Agrypnia` exits or is `SIGKILL`'d, Mach port death immediately reclaims the assertion.
 
-### 2. Headless DarkWake on AC Plug (Screen Hardware OFF)
+### 2. Automatic DarkWake &rarr; FullWake Promotion on AC Plug
 
-When a sleeping, closed MacBook is plugged into AC power, SMC triggers a `USB-C_plug` **DarkWake** (`kIOPMSystemCapabilityCPU = 1`, `kIOPMSystemCapabilityGraphics = 0`):
+When a sleeping, closed MacBook is plugged into AC power, SMC wakes into **DarkWake** (`kIOPMSystemCapabilityCPU = 1`, `kIOPMSystemCapabilityGraphics = 0`):
 
-- `Agrypnia` intercepts `kIOMessageSystemWillPowerOn`, `kIOMessageSystemHasPoweredOn`, and `kIOMessageSystemCapabilityChange` immediately (with `NSAppSleepDisabled = YES` and `NSActivityLatencyCritical`).
-- Holding `PreventSystemSleep` (`kIOPMDriverAssertionCPUBit`) + `NetworkClientActive` (`NetAcc`) keeps CPU, Wi-Fi/Ethernet, SSH, and background daemons online **without promoting DarkWake to FullWake** — the built-in display hardware stays completely OFF.
-- On-demand virtual displays are **never** touched during DarkWake.
+- Disassembling `powerd`'s `canSustainFullWake` gate reveals why naive wake calls fail while closed: `powerd` only permits `DarkWake -> FullWake` while `AppleClamshellState = Yes` if bit `0` of its internal clamshell-disable state is already set (`0x101`).
+- `Agrypnia` enforces the exact ordering: it acquires `PreventSystemSleep` with `AppliesOnLidClose = true` + `NetworkClientActive` **first** (setting `powerd`'s state bit), and immediately invokes `IOPMAssertionDeclareUserActivity(..., kIOPMUserActiveLocal, ...)` so `powerd` promotes the system straight into **FullWake** — in both logged-in GUI mode and pre-login `--daemon` mode.
+- The instant graphics come online (`NSWorkspaceDidWakeNotification` / `NSWorkspaceScreensDidWakeNotification` + 250ms readiness poll), `Agrypnia.app` pre-mounts the closed-lid HiDPI virtual display and disconnects the built-in panel so Remote Desktop sessions connect directly to a live virtual desktop with zero wake delay.
 
 ### 3. On-Demand Closed-Lid Virtual Display (Remote Desktop Safe)
 
@@ -74,9 +74,9 @@ With `AppliesOnLidClose` alone, macOS natively powers down the built-in panel on
 
 `Agrypnia.app` solves this with zero phantom screens during normal open-lid use:
 
-- **Created strictly on demand**: spins up a native `CGVirtualDisplay` (HiDPI 2x matching your built-in display's logical geometry + standard 16:10 / 16:9 modes) **only** when the lid is closed on AC in FullWake and no physical external monitor is connected.
-- **Apple Silicon panel disconnect**: pairs the virtual display with session-scoped (`kCGConfigureForSession`) `CGSConfigureDisplayEnabled(config, builtinID, false)` so the built-in panel is hardware-slept and removed from the display layout — Remote Desktop renders smoothly on the virtual display while the closed screen stays physically dark.
-- **Zero-flicker restoration**: on lid open, re-enables the built-in panel first, waits ~350ms for windows to glide back smoothly, then destroys the virtual display. Also tears down synchronously on `NSWorkspaceWillSleepNotification`, AC unplug, physical monitor hot-plug, toggle-off, Quit, or `SIGTERM`/`SIGINT`.
+- **Created strictly on demand**: spins up a native `CGVirtualDisplay` (HiDPI 2x matching your built-in display's logical geometry + standard 16:10 / 16:9 modes) the moment the lid closes on AC (and keeps it mounted across closed-lid sleep/unplug cycles since `WindowServer` sets `DesktopModeAppliesOnBatteryPower = 0`, allowing instant battery sleep with zero 10s sleep delay and ~8ms FullWake restoration when AC returns).
+- **Native `IOMFB` Clamshell Panel Off**: once `CGVirtualDisplay` is online with the lid closed, `WindowServer` automatically asserts `DesktopMode = 1` and `IOMFB` holds the physical built-in display at `power_state = 0` even across Remote Desktop wakes, restoring it natively in ~74ms when you open the lid. Session-scoped `CGSConfigureDisplayEnabled(false)` acts only as a belt-and-suspenders fallback if the built-in display ever remains online while closed.
+- **Zero-flicker lid-open restoration**: on lid open, waits ~350ms after `IOMFB` brings the built-in display online so windows glide back smoothly, then destroys the virtual display (leaving zero phantom screens during normal open-lid use). Also yields immediately if a physical external monitor is connected.
 - **Emergency Built-in Display Recovery (`⌃⌥⌘R`)**: registered globally via Carbon `RegisterEventHotKey` (**zero Accessibility permission required**). Pressing **`⌃⌥⌘R`** anywhere (or clicking the `⌃⌥⌘R` keycap pill, or running `agrypnia --restore-display` over SSH) scans `CGSGetDisplayList` including offline slots, force-enables every built-in display, runs `SLSDetectDisplays`, declares user activity to wake the backlight, and plays an audio beep confirmation.
 
 ---
@@ -94,10 +94,8 @@ With `AppliesOnLidClose` alone, macOS natively powers down the built-in panel on
 
 ## Prerequisites
 
-Because macOS restricts `com.apple.private.iokit.assertonlidclose` to Apple-signed binaries by default, `Agrypnia` requires:
-
-1. **SIP disabled** (`csrutil status` &rarr; `System Integrity Protection status: disabled.`)
-2. **Custom entitlement acceptance** (e.g., `amfi_get_out_of_my_way=1` in NVRAM `boot-args`)
+- **Standard GUI Mode (Logged-In Desktop)**: Works out of the box even with **SIP enabled** — `Agrypnia.app` uses standard `PreventSystemSleep` + on-demand `CGVirtualDisplay` (which triggers native `WindowServer` `DesktopMode = 1` on lid close with `IOMFB` panel hardware-OFF).
+- **Pre-Login Headless Daemon &amp; Full Kernel Gate (Optional)**: If you also want `com.apple.private.iokit.assertonlidclose` (`AppliesOnLidClose = 1`) for pre-login `--daemon` vigil and zero-gap clamshell protection, disable SIP (`csrutil status` &rarr; `disabled`) and set `amfi_get_out_of_my_way=1` in NVRAM `boot-args`.
 
 ---
 
