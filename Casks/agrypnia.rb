@@ -1,23 +1,22 @@
 # frozen_string_literal: true
 
 cask "agrypnia" do
-  version "1.0.0"
-  sha256 "c21d77225451b670fe73e54fbcbd7e318b66eaf44635daa0c69cb7402fc05121"
+  version "1.0.1"
+  sha256 "a2592ee23e4153452365baa4552a0e706f90e6894b88838fa5bba9529cc6f423"
 
   url "https://github.com/AotianNeo/Agrypnia/releases/download/v#{version}/Agrypnia-#{version}.zip"
   name "Agrypnia"
   desc "Sovereign closed-lid vigil engine via native powerd assertions"
   homepage "https://github.com/AotianNeo/Agrypnia"
 
-  depends_on macos: ">= :ventura"
+  depends_on macos: :ventura
 
   app "Agrypnia.app"
   binary "#{appdir}/Agrypnia.app/Contents/MacOS/Agrypnia", target: "agrypnia"
 
-  postflight do
-    system_command "/usr/bin/xattr",
-                   args: ["-dr", "com.apple.quarantine", "#{appdir}/Agrypnia.app"],
-                   sudo: false
+  postflight_steps do
+    run "/usr/bin/xattr",
+        args: ["-dr", "com.apple.quarantine", "#{appdir}/Agrypnia.app"]
   end
 
   uninstall quit: "com.aotianneo.agrypnia"

@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Sovereign Closed-Lid Vigil Engine for macOS &amp; Apple Silicon</strong><br />
-  Pure-C11 kernel-event core &middot; Native AppKit frosted HUD &middot; Zero polling &middot; Zero <code>pmset disablesleep</code> hacks
+  Pure-C11 kernel-event core &middot; Native adaptive Light/Dark AppKit HUD &middot; Zero polling &middot; Zero <code>pmset disablesleep</code> hacks
 </p>
 
 <p align="center">
@@ -22,7 +22,9 @@
 > ***Agrypnia*** (*Greek ἀγρυπνία* — intentional, lucid wakefulness through darkness): keep your MacBook's silicon awake beneath a closed lid on AC power, sleep natively on battery, and preserve manual &amp; idle sleep untouched.
 
 <p align="center">
-  <img src="assets/preview.png" width="380" alt="Agrypnia AppKit Control Surface" />
+  <img src="assets/preview-light.png" width="340" alt="Agrypnia Light Appearance" />
+  &nbsp;&nbsp;
+  <img src="assets/preview-dark.png" width="340" alt="Agrypnia Dark Appearance" />
 </p>
 
 ---

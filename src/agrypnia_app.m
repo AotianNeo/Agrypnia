@@ -1,9 +1,9 @@
 /*
- * Agrypnia — Native AppKit Menu-Bar & Frosted HUD Control Surface
+ * Agrypnia — Native AppKit Menu-Bar & Adaptive System-Theme HUD Control Surface
  *
  * Unified single binary:
  *   - Default launch (.app): Runs pure-C Agrypnia core directly on the main
- *     CFRunLoop + custom frosted-glass AppKit control panel & live status item.
+ *     CFRunLoop + adaptive Light/Dark AppKit popover panel & live status item.
  *   - CLI flags (--daemon / --status / --check): Pure headless C11 path without
  *     initializing NSApplication.
  *
@@ -30,25 +30,47 @@ static const CGFloat kPanelW = 364.0;
 static const CGFloat kPanelH = 540.0;
 
 /* -------------------------------------------------------------------------- */
-/* Color Palette Helpers                                                      */
+/* Adaptive Light / Dark Theme Palette                                        */
 /* -------------------------------------------------------------------------- */
 
-static NSColor *color_phase_accent(agrypnia_phase_t p) {
+static bool appearance_is_dark(NSAppearance *ap) {
+    NSAppearance *eff = ap ?: [NSApp effectiveAppearance];
+    NSAppearanceName match = [eff bestMatchFromAppearancesWithNames:@[
+        NSAppearanceNameAqua,
+        NSAppearanceNameDarkAqua
+    ]];
+    return [match isEqualToString:NSAppearanceNameDarkAqua];
+}
+
+static bool view_is_dark(NSView *v) {
+    return appearance_is_dark(v ? v.effectiveAppearance : nil);
+}
+
+static NSColor *color_phase_accent(agrypnia_phase_t p, bool dark) {
     switch (p) {
         case AGRYPNIA_PHASE_VIGIL_ARMED:
-            return [NSColor colorWithSRGBRed:0.20 green:0.88 blue:0.68 alpha:1.0]; /* luminous emerald */
+            return dark
+                ? [NSColor colorWithSRGBRed:0.20 green:0.86 blue:0.64 alpha:1.0]
+                : [NSColor colorWithSRGBRed:0.03 green:0.58 blue:0.41 alpha:1.0];
         case AGRYPNIA_PHASE_VIGIL_CLOSED:
-            return [NSColor colorWithSRGBRed:0.22 green:0.78 blue:0.98 alpha:1.0]; /* crisp cyan */
         case AGRYPNIA_PHASE_EXTERNAL_DAEMON:
-            return [NSColor colorWithSRGBRed:0.42 green:0.84 blue:0.98 alpha:1.0]; /* sky cyan */
+            return dark
+                ? [NSColor colorWithSRGBRed:0.26 green:0.78 blue:0.98 alpha:1.0]
+                : [NSColor colorWithSRGBRed:0.01 green:0.48 blue:0.78 alpha:1.0];
         case AGRYPNIA_PHASE_PD_DEBOUNCE:
-            return [NSColor colorWithSRGBRed:0.98 green:0.72 blue:0.24 alpha:1.0]; /* warm amber */
+            return dark
+                ? [NSColor colorWithSRGBRed:0.98 green:0.72 blue:0.24 alpha:1.0]
+                : [NSColor colorWithSRGBRed:0.82 green:0.47 blue:0.02 alpha:1.0];
         case AGRYPNIA_PHASE_ENTITLEMENT_ERROR:
-            return [NSColor colorWithSRGBRed:0.98 green:0.36 blue:0.38 alpha:1.0]; /* alert coral */
+            return dark
+                ? [NSColor colorWithSRGBRed:0.98 green:0.38 blue:0.40 alpha:1.0]
+                : [NSColor colorWithSRGBRed:0.84 green:0.16 blue:0.18 alpha:1.0];
         case AGRYPNIA_PHASE_STANDBY_BATTERY:
         case AGRYPNIA_PHASE_PAUSED:
         default:
-            return [NSColor colorWithSRGBRed:0.56 green:0.64 blue:0.76 alpha:1.0]; /* cool slate */
+            return dark
+                ? [NSColor colorWithSRGBRed:0.56 green:0.64 blue:0.76 alpha:1.0]
+                : [NSColor colorWithSRGBRed:0.38 green:0.46 blue:0.56 alpha:1.0];
     }
 }
 
@@ -66,7 +88,7 @@ static NSString *phase_title(agrypnia_phase_t p, int grace_rem) {
 }
 
 /* -------------------------------------------------------------------------- */
-/* Programmatic Retina Status Bar Glyph                                       */
+/* Programmatic Retina Status Bar Glyph (Template Image — Auto Light/Dark)    */
 /* -------------------------------------------------------------------------- */
 
 static NSImage *make_menubar_icon(agrypnia_phase_t phase) {
@@ -92,20 +114,18 @@ static NSImage *make_menubar_icon(agrypnia_phase_t phase) {
         CGContextAddQuadCurveToPoint(ctx, 9.0, 15.8, 15.8, 9.8);
         CGContextStrokePath(ctx);
 
-        /* Subtle lower eyelid horizon line */
+        /* Lower canopy rim */
         CGContextSetLineWidth(ctx, 1.15);
         CGContextMoveToPoint(ctx, 3.6, 8.8);
         CGContextAddQuadCurveToPoint(ctx, 9.0, 11.4, 14.4, 8.8);
         CGContextStrokePath(ctx);
 
-        /* Central lucid core dot beneath canopy */
+        /* Core dot beneath canopy */
         if (active) {
-            CGRect dot = CGRectMake(6.7, 3.6, 4.6, 4.6);
-            CGContextFillEllipseInRect(ctx, dot);
+            CGContextFillEllipseInRect(ctx, CGRectMake(6.7, 3.6, 4.6, 4.6));
         } else {
             CGContextSetLineWidth(ctx, 1.3);
-            CGRect ring = CGRectMake(7.0, 3.9, 4.0, 4.0);
-            CGContextStrokeEllipseInRect(ctx, ring);
+            CGContextStrokeEllipseInRect(ctx, CGRectMake(7.0, 3.9, 4.0, 4.0));
         }
 
         if (phase == AGRYPNIA_PHASE_PAUSED) {
@@ -121,7 +141,28 @@ static NSImage *make_menubar_icon(agrypnia_phase_t phase) {
 }
 
 /* -------------------------------------------------------------------------- */
-/* Custom View: Header Eclipse Emblem                                         */
+/* Adaptive Root Visual Effect View                                           */
+/* -------------------------------------------------------------------------- */
+
+@interface AgrypniaRootView : NSVisualEffectView
+@property (nonatomic, copy) void (^onAppearanceChanged)(bool dark);
+@end
+
+@implementation AgrypniaRootView
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    bool dark = view_is_dark(self);
+    self.layer.borderColor = (dark
+        ? [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.14]
+        : [NSColor colorWithSRGBRed:0.0 green:0.0 blue:0.0 alpha:0.12]).CGColor;
+    if (self.onAppearanceChanged) {
+        self.onAppearanceChanged(dark);
+    }
+}
+@end
+
+/* -------------------------------------------------------------------------- */
+/* Custom View: Header Eclipse Emblem (Adaptive Light/Dark)                   */
 /* -------------------------------------------------------------------------- */
 
 @interface AgrypniaEmblemView : NSView
@@ -131,40 +172,46 @@ static NSImage *make_menubar_icon(agrypnia_phase_t phase) {
 @implementation AgrypniaEmblemView
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
+    bool dark = view_is_dark(self);
     CGContextRef ctx = [NSGraphicsContext currentContext].CGContext;
     CGContextSetShouldAntialias(ctx, true);
 
     CGRect b = self.bounds;
     CGFloat w = b.size.width;
     CGFloat h = b.size.height;
-    NSColor *acc = color_phase_accent(self.phase);
+    NSColor *acc = color_phase_accent(self.phase, dark);
 
-    /* Rounded mini dark plate */
     NSBezierPath *plate = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(b, 0.5, 0.5)
-                                                          xRadius:6.0 yRadius:6.0];
-    [[NSColor colorWithSRGBRed:0.08 green:0.10 blue:0.16 alpha:0.95] setFill];
+                                                          xRadius:6.5 yRadius:6.5];
+    NSColor *plateFill = dark
+        ? [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.08]
+        : [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.78];
+    [plateFill setFill];
     [plate fill];
-    [[acc colorWithAlphaComponent:0.35] setStroke];
+    [[acc colorWithAlphaComponent:dark ? 0.42 : 0.35] setStroke];
     plate.lineWidth = 1.0;
     [plate stroke];
 
     /* Closed canopy arc */
-    CGContextSetLineWidth(ctx, 1.6);
+    CGContextSetLineWidth(ctx, 1.65);
     CGContextSetLineCap(ctx, kCGLineCapRound);
-    CGContextSetRGBStrokeColor(ctx, 0.90, 0.94, 0.99, 0.92);
+    NSColor *canopyCol = dark
+        ? [NSColor colorWithSRGBRed:0.92 green:0.96 blue:1.0 alpha:0.95]
+        : [NSColor colorWithSRGBRed:0.12 green:0.16 blue:0.24 alpha:0.90];
+    [canopyCol setStroke];
     CGContextMoveToPoint(ctx, w * 0.20, h * 0.55);
     CGContextAddQuadCurveToPoint(ctx, w * 0.50, h * 0.84, w * 0.80, h * 0.55);
     CGContextStrokePath(ctx);
 
     /* Core dot */
     [acc setFill];
-    CGFloat r = w * 0.14;
+    CGFloat r = w * 0.145;
     CGContextFillEllipseInRect(ctx, CGRectMake(w * 0.5 - r, h * 0.34 - r, r * 2.0, r * 2.0));
 }
 @end
 
 /* -------------------------------------------------------------------------- */
-/* Custom View: Hero Vigil Telemetry Ring & Status Card                       */
+/* Custom View: Hero Vigil Telemetry Ring & Status Card (Adaptive Light/Dark) */
 /* -------------------------------------------------------------------------- */
 
 @interface AgrypniaHeroCard : NSView
@@ -176,45 +223,55 @@ static NSImage *make_menubar_icon(agrypnia_phase_t phase) {
 
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
+    bool dark = view_is_dark(self);
     CGContextRef ctx = [NSGraphicsContext currentContext].CGContext;
     CGContextSetShouldAntialias(ctx, true);
 
-    NSColor *acc = color_phase_accent(self.snap.phase);
+    NSColor *acc = color_phase_accent(self.snap.phase, dark);
     CGFloat ar = 0, ag = 0, ab = 0, aa = 1;
     [[acc colorUsingColorSpace:[NSColorSpace sRGBColorSpace]] getRed:&ar green:&ag blue:&ab alpha:&aa];
 
     CGRect bounds = self.bounds;
 
-    /* Inset frosted card plate */
+    /* Adaptive frosted card plate */
     NSBezierPath *card = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(bounds, 0.5, 0.5)
                                                          xRadius:13.0 yRadius:13.0];
-    [[NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.048] setFill];
+    NSColor *cardFill = dark
+        ? [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.065]
+        : [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.70];
+    [cardFill setFill];
     [card fill];
 
-    /* Subtle accent top-left ambient wash inside card */
+    /* Subtle accent ambient wash behind telemetry ring */
     CGContextSaveGState(ctx);
     [card addClip];
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGFloat washCols[] = { ar, ag, ab, 0.16, ar, ag, ab, 0.0 };
+    CGFloat washAlpha = dark ? 0.18 : 0.12;
+    CGFloat washCols[] = { ar, ag, ab, washAlpha, ar, ag, ab, 0.0 };
     CGFloat washLocs[] = { 0.0, 1.0 };
     CGGradientRef wg = CGGradientCreateWithColorComponents(cs, washCols, washLocs, 2);
     CGPoint ringCenter = CGPointMake(44.0, bounds.size.height * 0.5);
-    CGContextDrawRadialGradient(ctx, wg, ringCenter, 2.0, ringCenter, 130.0, 0);
+    CGContextDrawRadialGradient(ctx, wg, ringCenter, 0.0, ringCenter, 130.0,
+                                kCGGradientDrawsBeforeStartLocation);
     CGGradientRelease(wg);
     CGContextRestoreGState(ctx);
 
-    [[acc colorWithAlphaComponent:0.28] setStroke];
+    [[acc colorWithAlphaComponent:dark ? 0.34 : 0.30] setStroke];
     card.lineWidth = 1.0;
     [card stroke];
 
-    /* Precision Telemetry Ring (left side) */
+    /* Precision degree ticks */
     CGFloat outerR = 23.0;
     for (int i = 0; i < 24; i++) {
         CGFloat ang = (CGFloat)i * (2.0 * M_PI / 24.0);
         bool major = (i % 6 == 0);
         CGFloat r1 = outerR - (major ? 4.2 : 2.2);
         CGContextSetLineWidth(ctx, major ? 1.1 : 0.7);
-        CGContextSetRGBStrokeColor(ctx, 0.72, 0.80, 0.92, major ? 0.36 : 0.14);
+        if (dark) {
+            CGContextSetRGBStrokeColor(ctx, 0.75, 0.82, 0.94, major ? 0.38 : 0.15);
+        } else {
+            CGContextSetRGBStrokeColor(ctx, 0.15, 0.22, 0.34, major ? 0.32 : 0.14);
+        }
         CGContextMoveToPoint(ctx, ringCenter.x + cos(ang) * r1, ringCenter.y + sin(ang) * r1);
         CGContextAddLineToPoint(ctx, ringCenter.x + cos(ang) * outerR, ringCenter.y + sin(ang) * outerR);
         CGContextStrokePath(ctx);
@@ -223,7 +280,11 @@ static NSImage *make_menubar_icon(agrypnia_phase_t phase) {
     /* Track ring */
     CGFloat arcR = 16.5;
     CGContextSetLineWidth(ctx, 2.6);
-    CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 0.10);
+    if (dark) {
+        CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 0.12);
+    } else {
+        CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 0.09);
+    }
     CGContextAddArc(ctx, ringCenter.x, ringCenter.y, arcR, 0, 2.0 * M_PI, 0);
     CGContextStrokePath(ctx);
 
@@ -243,9 +304,9 @@ static NSImage *make_menubar_icon(agrypnia_phase_t phase) {
 
     if (sweepFrac > 0.0) {
         CGContextSaveGState(ctx);
-        CGFloat shCol[4] = { ar, ag, ab, 0.65 };
+        CGFloat shCol[4] = { ar, ag, ab, dark ? 0.62 : 0.32 };
         CGColorRef sh = CGColorCreate(cs, shCol);
-        CGContextSetShadowWithColor(ctx, CGSizeZero, 6.0, sh);
+        CGContextSetShadowWithColor(ctx, CGSizeZero, dark ? 6.0 : 4.0, sh);
         CGContextSetLineWidth(ctx, 2.8);
         CGContextSetLineCap(ctx, kCGLineCapRound);
         CGContextSetRGBStrokeColor(ctx, ar, ag, ab, 0.98);
@@ -258,9 +319,13 @@ static NSImage *make_menubar_icon(agrypnia_phase_t phase) {
     }
 
     /* Inner clamshell canopy + core dot */
-    CGContextSetLineWidth(ctx, 1.5);
+    CGContextSetLineWidth(ctx, 1.55);
     CGContextSetLineCap(ctx, kCGLineCapRound);
-    CGContextSetRGBStrokeColor(ctx, 0.92, 0.96, 1.0, 0.90);
+    if (dark) {
+        CGContextSetRGBStrokeColor(ctx, 0.92, 0.96, 1.0, 0.92);
+    } else {
+        CGContextSetRGBStrokeColor(ctx, 0.14, 0.18, 0.28, 0.88);
+    }
     CGContextMoveToPoint(ctx, ringCenter.x - 7.5, ringCenter.y + 1.0);
     CGContextAddQuadCurveToPoint(ctx, ringCenter.x, ringCenter.y + 8.5, ringCenter.x + 7.5, ringCenter.y + 1.0);
     CGContextStrokePath(ctx);
@@ -270,17 +335,20 @@ static NSImage *make_menubar_icon(agrypnia_phase_t phase) {
 
     CGColorSpaceRelease(cs);
 
-    /* Right side typography */
+    /* Right side semantic typography */
     CGFloat tx = 82.0;
     CGFloat tw = bounds.size.width - tx - 14.0;
 
     NSMutableParagraphStyle *truncStyle = [[NSMutableParagraphStyle alloc] init];
     truncStyle.lineBreakMode = NSLineBreakByTruncatingTail;
 
+    NSColor *titleCol = dark
+        ? [NSColor colorWithSRGBRed:0.96 green:0.98 blue:1.0 alpha:1.0]
+        : [NSColor colorWithSRGBRed:0.08 green:0.11 blue:0.18 alpha:1.0];
     NSString *title = phase_title(self.snap.phase, self.snap.grace_remaining_sec);
     NSDictionary *titleAttr = @{
         NSFontAttributeName: [NSFont systemFontOfSize:14.5 weight:NSFontWeightBold],
-        NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.96 green:0.98 blue:1.0 alpha:1.0],
+        NSForegroundColorAttributeName: titleCol,
         NSKernAttributeName: @0.7,
         NSParagraphStyleAttributeName: truncStyle
     };
@@ -300,7 +368,7 @@ static NSImage *make_menubar_icon(agrypnia_phase_t phase) {
     }
     NSDictionary *midAttr = @{
         NSFontAttributeName: [NSFont monospacedSystemFontOfSize:10.0 weight:NSFontWeightMedium],
-        NSForegroundColorAttributeName: [acc colorWithAlphaComponent:0.98],
+        NSForegroundColorAttributeName: acc,
         NSParagraphStyleAttributeName: truncStyle
     };
     [midLine drawInRect:NSMakeRect(tx, bounds.size.height - 47.0, tw, 15.0) withAttributes:midAttr];
@@ -309,8 +377,10 @@ static NSImage *make_menubar_icon(agrypnia_phase_t phase) {
         ? @"WARNING: Global SleepDisabled=1"
         : @"SleepDisabled=0 · Manual & idle sleep intact";
     NSColor *subCol = self.snap.sleep_disabled
-        ? [NSColor colorWithSRGBRed:0.98 green:0.46 blue:0.44 alpha:1.0]
-        : [NSColor colorWithSRGBRed:0.62 green:0.70 blue:0.80 alpha:0.95];
+        ? color_phase_accent(AGRYPNIA_PHASE_ENTITLEMENT_ERROR, dark)
+        : (dark
+            ? [NSColor colorWithSRGBRed:0.62 green:0.70 blue:0.80 alpha:0.95]
+            : [NSColor colorWithSRGBRed:0.32 green:0.39 blue:0.49 alpha:0.95]);
     NSDictionary *subAttr = @{
         NSFontAttributeName: [NSFont systemFontOfSize:10.3 weight:NSFontWeightRegular],
         NSForegroundColorAttributeName: subCol,
@@ -321,59 +391,77 @@ static NSImage *make_menubar_icon(agrypnia_phase_t phase) {
 @end
 
 /* -------------------------------------------------------------------------- */
-/* Custom View: Precision Hardware Telemetry Metric Tile                      */
+/* Custom View: Precision Hardware Telemetry Metric Tile (Adaptive)           */
 /* -------------------------------------------------------------------------- */
 
 @interface AgrypniaMetricTile : NSView
 @property (nonatomic, copy) NSString *label;
 @property (nonatomic, copy) NSString *value;
 @property (nonatomic, copy) NSString *caption;
-@property (nonatomic, strong) NSColor *dotColor;
+@property (nonatomic) agrypnia_phase_t dotPhase;
+@property (nonatomic) bool useCustomDot;
+@property (nonatomic, strong) NSColor *customDotDark;
+@property (nonatomic, strong) NSColor *customDotLight;
 @end
 
 @implementation AgrypniaMetricTile
 
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
+    bool dark = view_is_dark(self);
     CGRect b = self.bounds;
     NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(b, 0.5, 0.5)
                                                        xRadius:11.0 yRadius:11.0];
-    [[NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.040] setFill];
+    NSColor *fill = dark
+        ? [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.055]
+        : [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.65];
+    NSColor *stroke = dark
+        ? [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.10]
+        : [NSColor colorWithSRGBRed:0.0 green:0.0 blue:0.0 alpha:0.08];
+    [fill setFill];
     [bg fill];
-    [[NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.085] setStroke];
+    [stroke setStroke];
     bg.lineWidth = 0.75;
     [bg stroke];
 
-    /* Top label */
+    NSColor *lblCol = dark
+        ? [NSColor colorWithSRGBRed:0.54 green:0.62 blue:0.74 alpha:1.0]
+        : [NSColor colorWithSRGBRed:0.38 green:0.45 blue:0.55 alpha:1.0];
     NSDictionary *lblAttr = @{
         NSFontAttributeName: [NSFont systemFontOfSize:9.0 weight:NSFontWeightSemibold],
-        NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.48 green:0.56 blue:0.67 alpha:1.0],
+        NSForegroundColorAttributeName: lblCol,
         NSKernAttributeName: @1.1
     };
     [self.label drawInRect:NSMakeRect(12.0, b.size.height - 19.0, b.size.width - 34.0, 12.0)
             withAttributes:lblAttr];
 
-    /* Status indicator dot */
-    if (self.dotColor) {
+    NSColor *dot = self.useCustomDot
+        ? (dark ? self.customDotDark : self.customDotLight)
+        : color_phase_accent(self.dotPhase, dark);
+    if (dot) {
         CGContextRef ctx = [NSGraphicsContext currentContext].CGContext;
         CGContextSaveGState(ctx);
-        [self.dotColor setFill];
+        [dot setFill];
         CGContextFillEllipseInRect(ctx, CGRectMake(b.size.width - 18.0, b.size.height - 16.5, 6.0, 6.0));
         CGContextRestoreGState(ctx);
     }
 
-    /* Main value */
+    NSColor *valCol = dark
+        ? [NSColor colorWithSRGBRed:0.95 green:0.97 blue:1.0 alpha:1.0]
+        : [NSColor colorWithSRGBRed:0.09 green:0.12 blue:0.18 alpha:1.0];
     NSDictionary *valAttr = @{
         NSFontAttributeName: [NSFont systemFontOfSize:13.0 weight:NSFontWeightSemibold],
-        NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.94 green:0.96 blue:0.99 alpha:1.0]
+        NSForegroundColorAttributeName: valCol
     };
     [self.value drawInRect:NSMakeRect(12.0, 21.0, b.size.width - 20.0, 18.0)
             withAttributes:valAttr];
 
-    /* Technical sub-caption */
+    NSColor *capCol = dark
+        ? [NSColor colorWithSRGBRed:0.50 green:0.58 blue:0.69 alpha:0.95]
+        : [NSColor colorWithSRGBRed:0.36 green:0.43 blue:0.53 alpha:0.95];
     NSDictionary *capAttr = @{
         NSFontAttributeName: [NSFont monospacedSystemFontOfSize:9.2 weight:NSFontWeightRegular],
-        NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.44 green:0.52 blue:0.63 alpha:0.95]
+        NSForegroundColorAttributeName: capCol
     };
     [self.caption drawInRect:NSMakeRect(12.0, 7.0, b.size.width - 20.0, 13.0)
               withAttributes:capAttr];
@@ -381,30 +469,48 @@ static NSImage *make_menubar_icon(agrypnia_phase_t phase) {
 @end
 
 /* -------------------------------------------------------------------------- */
-/* Custom View: Frosted Section Container                                     */
+/* Custom View: Adaptive Frosted Section Container                            */
 /* -------------------------------------------------------------------------- */
 
 @interface AgrypniaCardBox : NSView
 @property (nonatomic) CGFloat radius;
-@property (nonatomic, strong) NSColor *fillTint;
+@property (nonatomic) bool recessed;
 @end
 
 @implementation AgrypniaCardBox
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
+    bool dark = view_is_dark(self);
     NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 0.5, 0.5)
                                                       xRadius:self.radius > 0 ? self.radius : 12.0
                                                       yRadius:self.radius > 0 ? self.radius : 12.0];
-    [(self.fillTint ?: [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.040]) setFill];
+    NSColor *fill = nil;
+    NSColor *stroke = nil;
+    if (self.recessed) {
+        fill = dark
+            ? [NSColor colorWithSRGBRed:0.0 green:0.0 blue:0.0 alpha:0.32]
+            : [NSColor colorWithSRGBRed:0.08 green:0.12 blue:0.20 alpha:0.055];
+        stroke = dark
+            ? [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.08]
+            : [NSColor colorWithSRGBRed:0.0 green:0.0 blue:0.0 alpha:0.08];
+    } else {
+        fill = dark
+            ? [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.055]
+            : [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.65];
+        stroke = dark
+            ? [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.10]
+            : [NSColor colorWithSRGBRed:0.0 green:0.0 blue:0.0 alpha:0.08];
+    }
+    [fill setFill];
     [p fill];
-    [[NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.085] setStroke];
+    [stroke setStroke];
     p.lineWidth = 0.75;
     [p stroke];
 }
 @end
 
 /* -------------------------------------------------------------------------- */
-/* Custom Panel: Borderless Frosted HUD Window                                */
+/* Custom Panel: Borderless Adaptive Popover Window                           */
 /* -------------------------------------------------------------------------- */
 
 @interface AgrypniaPanel : NSPanel
@@ -416,12 +522,11 @@ static NSImage *make_menubar_icon(agrypnia_phase_t phase) {
 @end
 
 /* -------------------------------------------------------------------------- */
-/* Login Item Helper (~/Library/LaunchAgents/com.aotianneo.agrypnia.app.plist)*/
+/* Login Item Helper                                                          */
 /* -------------------------------------------------------------------------- */
 
 static NSString *login_agent_plist_path(void) {
-    NSString *home = NSHomeDirectory();
-    return [home stringByAppendingPathComponent:
+    return [NSHomeDirectory() stringByAppendingPathComponent:
             [NSString stringWithFormat:@"Library/LaunchAgents/%@.plist", kLoginAgentLabel]];
 }
 
@@ -439,8 +544,8 @@ static bool set_launch_at_login(bool enable) {
         return true;
     }
 
-    NSString *dir = [path stringByDeletingLastPathComponent];
-    [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    [fm createDirectoryAtPath:[path stringByDeletingLastPathComponent]
+  withIntermediateDirectories:YES attributes:nil error:nil];
 
     NSString *execPath = [[NSBundle mainBundle] executablePath];
     if (!execPath || execPath.length == 0) {
@@ -464,14 +569,18 @@ static bool set_launch_at_login(bool enable) {
 @interface AgrypniaAppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate>
 @property (nonatomic, strong) NSStatusItem *statusItem;
 @property (nonatomic, strong) AgrypniaPanel *panel;
-@property (nonatomic, strong) NSView *panelRoot;
+@property (nonatomic, strong) AgrypniaRootView *panelRoot;
 @property (nonatomic, strong) AgrypniaEmblemView *emblemView;
+@property (nonatomic, strong) NSTextField *brandLabel;
+@property (nonatomic, strong) NSTextField *verBadge;
 @property (nonatomic, strong) NSSwitch *masterSwitch;
 @property (nonatomic, strong) AgrypniaHeroCard *heroCard;
 @property (nonatomic, strong) AgrypniaMetricTile *tilePower;
 @property (nonatomic, strong) AgrypniaMetricTile *tileLid;
 @property (nonatomic, strong) AgrypniaMetricTile *tileSleep;
 @property (nonatomic, strong) AgrypniaMetricTile *tileDisplay;
+@property (nonatomic, strong) NSView *div1;
+@property (nonatomic, strong) NSView *div2;
 @property (nonatomic, strong) NSSegmentedControl *graceSeg;
 @property (nonatomic, strong) NSSegmentedControl *displaySeg;
 @property (nonatomic, strong) NSSwitch *loginSwitch;
@@ -484,6 +593,7 @@ static bool set_launch_at_login(bool enable) {
 @property (nonatomic) int displaySettleSec;
 @property (nonatomic) bool showPanelOnLaunch;
 @property (nonatomic, copy) NSString *previewOutputPath;
+@property (nonatomic, copy) NSString *previewAppearance;
 - (void)applySnapshot:(agrypnia_snapshot_t)s;
 - (void)appendEventLine:(NSString *)line;
 @end
@@ -552,6 +662,32 @@ static void on_core_log_trampoline(const char *ts, const char *msg, void *ctx) {
     return tf;
 }
 
+- (void)refreshDynamicChromeForDark:(bool)dark {
+    self.panelRoot.layer.borderColor = (dark
+        ? [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.14]
+        : [NSColor colorWithSRGBRed:0.0 green:0.0 blue:0.0 alpha:0.12]).CGColor;
+
+    NSColor *divCol = dark
+        ? [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.08]
+        : [NSColor colorWithSRGBRed:0.0 green:0.0 blue:0.0 alpha:0.08];
+    self.div1.layer.backgroundColor = divCol.CGColor;
+    self.div2.layer.backgroundColor = divCol.CGColor;
+
+    self.verBadge.textColor = dark
+        ? [NSColor colorWithSRGBRed:0.46 green:0.84 blue:0.98 alpha:0.95]
+        : [NSColor colorWithSRGBRed:0.01 green:0.46 blue:0.74 alpha:1.0];
+    self.verBadge.layer.backgroundColor = (dark
+        ? [NSColor colorWithSRGBRed:0.22 green:0.74 blue:0.97 alpha:0.14]
+        : [NSColor colorWithSRGBRed:0.01 green:0.52 blue:0.82 alpha:0.11]).CGColor;
+
+    [self.emblemView setNeedsDisplay:YES];
+    [self.heroCard setNeedsDisplay:YES];
+    [self.tilePower setNeedsDisplay:YES];
+    [self.tileLid setNeedsDisplay:YES];
+    [self.tileSleep setNeedsDisplay:YES];
+    [self.tileDisplay setNeedsDisplay:YES];
+}
+
 - (void)buildPanelUI {
     NSRect frame = NSMakeRect(0, 0, kPanelW, kPanelH);
     self.panel = [[AgrypniaPanel alloc]
@@ -568,23 +704,26 @@ static void on_core_log_trampoline(const char *ts, const char *msg, void *ctx) {
     self.panel.movableByWindowBackground = YES;
     self.panel.delegate = self;
 
-    /* Root frosted glass surface */
-    NSVisualEffectView *vev = [[NSVisualEffectView alloc] initWithFrame:frame];
-    vev.material = NSVisualEffectMaterialHUDWindow;
+    /* Native Adaptive macOS Popover Frosted Glass — automatically follows Light/Dark Mode */
+    AgrypniaRootView *vev = [[AgrypniaRootView alloc] initWithFrame:frame];
+    vev.material = NSVisualEffectMaterialPopover;
     vev.blendingMode = NSVisualEffectBlendingModeBehindWindow;
     vev.state = NSVisualEffectStateActive;
-    vev.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
     vev.wantsLayer = YES;
     vev.layer.cornerRadius = 18.0;
     vev.layer.masksToBounds = YES;
     vev.layer.borderWidth = 1.0;
-    vev.layer.borderColor = [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.13].CGColor;
 
-    /* Obsidian translucent glaze so contrast is razor-sharp on any wallpaper */
-    NSView *glaze = [[NSView alloc] initWithFrame:frame];
-    glaze.wantsLayer = YES;
-    glaze.layer.backgroundColor = [NSColor colorWithSRGBRed:0.038 green:0.048 blue:0.082 alpha:0.80].CGColor;
-    [vev addSubview:glaze];
+    if ([self.previewAppearance isEqualToString:@"light"]) {
+        vev.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+    } else if ([self.previewAppearance isEqualToString:@"dark"]) {
+        vev.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    }
+
+    __weak typeof(self) weakSelf = self;
+    vev.onAppearanceChanged = ^(bool dark) {
+        [weakSelf refreshDynamicChromeForDark:dark];
+    };
 
     self.panel.contentView = vev;
     self.panelRoot = vev;
@@ -597,32 +736,25 @@ static void on_core_log_trampoline(const char *ts, const char *msg, void *ctx) {
     self.emblemView = [[AgrypniaEmblemView alloc] initWithFrame:NSMakeRect(pad, headerY + 3.0, 26.0, 26.0)];
     [vev addSubview:self.emblemView];
 
-    NSTextField *brand = [self makeLabel:@"AGRYPNIA"
-                                    size:13.5
-                                  weight:NSFontWeightBold
-                                   color:[NSColor colorWithSRGBRed:0.95 green:0.97 blue:1.0 alpha:1.0]];
+    self.brandLabel = [self makeLabel:@"AGRYPNIA" size:13.5 weight:NSFontWeightBold color:[NSColor labelColor]];
     NSMutableAttributedString *bStr = [[NSMutableAttributedString alloc]
         initWithString:@"AGRYPNIA"
             attributes:@{
                 NSFontAttributeName: [NSFont systemFontOfSize:13.5 weight:NSFontWeightBold],
-                NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.95 green:0.97 blue:1.0 alpha:1.0],
+                NSForegroundColorAttributeName: [NSColor labelColor],
                 NSKernAttributeName: @1.8
             }];
-    brand.attributedStringValue = bStr;
-    brand.frame = NSMakeRect(pad + 34.0, headerY + 7.0, 108.0, 18.0);
-    [vev addSubview:brand];
+    self.brandLabel.attributedStringValue = bStr;
+    self.brandLabel.frame = NSMakeRect(pad + 34.0, headerY + 7.0, 108.0, 18.0);
+    [vev addSubview:self.brandLabel];
 
-    NSTextField *verBadge = [self makeLabel:@"v1.0"
-                                       size:9.5
-                                     weight:NSFontWeightMedium
-                                      color:[NSColor colorWithSRGBRed:0.46 green:0.84 blue:0.98 alpha:0.95]];
-    verBadge.font = [NSFont monospacedSystemFontOfSize:9.5 weight:NSFontWeightMedium];
-    verBadge.alignment = NSTextAlignmentCenter;
-    verBadge.wantsLayer = YES;
-    verBadge.layer.backgroundColor = [NSColor colorWithSRGBRed:0.22 green:0.74 blue:0.97 alpha:0.13].CGColor;
-    verBadge.layer.cornerRadius = 5.0;
-    verBadge.frame = NSMakeRect(pad + 132.0, headerY + 8.5, 36.0, 15.5);
-    [vev addSubview:verBadge];
+    self.verBadge = [self makeLabel:@"v1.0.1" size:9.2 weight:NSFontWeightMedium color:[NSColor controlAccentColor]];
+    self.verBadge.font = [NSFont monospacedSystemFontOfSize:9.2 weight:NSFontWeightMedium];
+    self.verBadge.alignment = NSTextAlignmentCenter;
+    self.verBadge.wantsLayer = YES;
+    self.verBadge.layer.cornerRadius = 5.0;
+    self.verBadge.frame = NSMakeRect(pad + 132.0, headerY + 8.5, 44.0, 15.5);
+    [vev addSubview:self.verBadge];
 
     self.masterSwitch = [[NSSwitch alloc] initWithFrame:NSMakeRect(kPanelW - pad - 40.0, headerY + 4.0, 40.0, 24.0)];
     self.masterSwitch.controlSize = NSControlSizeSmall;
@@ -666,11 +798,8 @@ static void on_core_log_trampoline(const char *ts, const char *msg, void *ctx) {
     ctrlBox.radius = 12.0;
     [vev addSubview:ctrlBox];
 
-    NSColor *rowTextCol = [NSColor colorWithSRGBRed:0.86 green:0.90 blue:0.96 alpha:1.0];
-    NSColor *divCol = [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.065];
-
     /* Row 1: USB-C PD Debounce */
-    NSTextField *r1Lbl = [self makeLabel:@"USB-C PD Debounce" size:11.5 weight:NSFontWeightMedium color:rowTextCol];
+    NSTextField *r1Lbl = [self makeLabel:@"USB-C PD Debounce" size:11.5 weight:NSFontWeightMedium color:[NSColor labelColor]];
     r1Lbl.frame = NSMakeRect(12.0, ctrlH - 29.0, 140.0, 16.0);
     [ctrlBox addSubview:r1Lbl];
 
@@ -684,13 +813,12 @@ static void on_core_log_trampoline(const char *ts, const char *msg, void *ctx) {
     self.graceSeg.selectedSegment = [self graceSegmentForSeconds:self.acGraceSec];
     [ctrlBox addSubview:self.graceSeg];
 
-    NSView *div1 = [[NSView alloc] initWithFrame:NSMakeRect(12.0, ctrlH - 38.0, innerW - 24.0, 0.75)];
-    div1.wantsLayer = YES;
-    div1.layer.backgroundColor = divCol.CGColor;
-    [ctrlBox addSubview:div1];
+    self.div1 = [[NSView alloc] initWithFrame:NSMakeRect(12.0, ctrlH - 38.0, innerW - 24.0, 0.75)];
+    self.div1.wantsLayer = YES;
+    [ctrlBox addSubview:self.div1];
 
     /* Row 2: Closed-Lid Internal Display Sleep */
-    NSTextField *r2Lbl = [self makeLabel:@"Closed-Lid Panel" size:11.5 weight:NSFontWeightMedium color:rowTextCol];
+    NSTextField *r2Lbl = [self makeLabel:@"Closed-Lid Panel" size:11.5 weight:NSFontWeightMedium color:[NSColor labelColor]];
     r2Lbl.frame = NSMakeRect(12.0, ctrlH - 67.0, 130.0, 16.0);
     [ctrlBox addSubview:r2Lbl];
 
@@ -704,13 +832,12 @@ static void on_core_log_trampoline(const char *ts, const char *msg, void *ctx) {
     self.displaySeg.selectedSegment = [self displaySegmentForPolicy:self.sleepInternalDisplay sec:self.displaySettleSec];
     [ctrlBox addSubview:self.displaySeg];
 
-    NSView *div2 = [[NSView alloc] initWithFrame:NSMakeRect(12.0, ctrlH - 76.0, innerW - 24.0, 0.75)];
-    div2.wantsLayer = YES;
-    div2.layer.backgroundColor = divCol.CGColor;
-    [ctrlBox addSubview:div2];
+    self.div2 = [[NSView alloc] initWithFrame:NSMakeRect(12.0, ctrlH - 76.0, innerW - 24.0, 0.75)];
+    self.div2.wantsLayer = YES;
+    [ctrlBox addSubview:self.div2];
 
     /* Row 3: Launch at Login */
-    NSTextField *r3Lbl = [self makeLabel:@"Launch at Login" size:11.5 weight:NSFontWeightMedium color:rowTextCol];
+    NSTextField *r3Lbl = [self makeLabel:@"Launch at Login" size:11.5 weight:NSFontWeightMedium color:[NSColor labelColor]];
     r3Lbl.frame = NSMakeRect(12.0, 11.0, 150.0, 16.0);
     [ctrlBox addSubview:r3Lbl];
 
@@ -726,67 +853,49 @@ static void on_core_log_trampoline(const char *ts, const char *msg, void *ctx) {
     CGFloat logY = ctrlY - logH - 12.0;
     AgrypniaCardBox *logBox = [[AgrypniaCardBox alloc] initWithFrame:NSMakeRect(pad, logY, innerW, logH)];
     logBox.radius = 11.0;
-    logBox.fillTint = [NSColor colorWithSRGBRed:0.01 green:0.015 blue:0.03 alpha:0.46];
+    logBox.recessed = YES;
     [vev addSubview:logBox];
 
     NSTextField *logHdr = [self makeLabel:@"KERNEL EVENT STREAM"
                                      size:8.5
                                    weight:NSFontWeightSemibold
-                                    color:[NSColor colorWithSRGBRed:0.48 green:0.56 blue:0.68 alpha:0.95]];
+                                    color:[NSColor secondaryLabelColor]];
     logHdr.frame = NSMakeRect(11.0, logH - 18.0, innerW - 22.0, 11.0);
     [logBox addSubview:logHdr];
 
     self.eventConsole = [self makeLabel:@"Awaiting IOKit power notifications..."
                                    size:9.2
                                  weight:NSFontWeightRegular
-                                  color:[NSColor colorWithSRGBRed:0.78 green:0.85 blue:0.94 alpha:0.95]];
+                                  color:[NSColor labelColor]];
     self.eventConsole.font = [NSFont monospacedSystemFontOfSize:9.2 weight:NSFontWeightRegular];
     self.eventConsole.maximumNumberOfLines = 3;
     self.eventConsole.lineBreakMode = NSLineBreakByTruncatingTail;
     self.eventConsole.frame = NSMakeRect(11.0, 7.0, innerW - 22.0, 44.0);
     [logBox addSubview:self.eventConsole];
 
-    /* 6. Footer Bar */
+    /* 6. Footer Bar (Native adaptive rounded AppKit buttons) */
     CGFloat footY = 14.0;
     NSTextField *cpuLbl = [self makeLabel:@"0.0% CPU · CFRunLoop · C11"
                                      size:9.5
                                    weight:NSFontWeightRegular
-                                    color:[NSColor colorWithSRGBRed:0.50 green:0.58 blue:0.70 alpha:0.95]];
+                                    color:[NSColor secondaryLabelColor]];
     cpuLbl.font = [NSFont monospacedSystemFontOfSize:9.5 weight:NSFontWeightRegular];
     cpuLbl.frame = NSMakeRect(pad + 2.0, footY + 4.0, 186.0, 14.0);
     [vev addSubview:cpuLbl];
 
     self.checkBtn = [NSButton buttonWithTitle:@"Self-Check" target:self action:@selector(onSelfCheck:)];
-    self.checkBtn.bordered = NO;
-    self.checkBtn.wantsLayer = YES;
-    self.checkBtn.layer.backgroundColor = [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.08].CGColor;
-    self.checkBtn.layer.borderColor = [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.14].CGColor;
-    self.checkBtn.layer.borderWidth = 0.75;
-    self.checkBtn.layer.cornerRadius = 7.0;
-    self.checkBtn.attributedTitle = [[NSAttributedString alloc]
-        initWithString:@"Self-Check"
-            attributes:@{
-                NSFontAttributeName: [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium],
-                NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.88 green:0.93 blue:0.98 alpha:1.0]
-            }];
-    self.checkBtn.frame = NSMakeRect(kPanelW - pad - 134.0, footY, 76.0, 23.0);
+    self.checkBtn.bezelStyle = NSBezelStyleRounded;
+    self.checkBtn.controlSize = NSControlSizeSmall;
+    self.checkBtn.frame = NSMakeRect(kPanelW - pad - 134.0, footY, 78.0, 22.0);
     [vev addSubview:self.checkBtn];
 
     NSButton *quitBtn = [NSButton buttonWithTitle:@"Quit" target:self action:@selector(onQuit:)];
-    quitBtn.bordered = NO;
-    quitBtn.wantsLayer = YES;
-    quitBtn.layer.backgroundColor = [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.06].CGColor;
-    quitBtn.layer.borderColor = [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.12].CGColor;
-    quitBtn.layer.borderWidth = 0.75;
-    quitBtn.layer.cornerRadius = 7.0;
-    quitBtn.attributedTitle = [[NSAttributedString alloc]
-        initWithString:@"Quit"
-            attributes:@{
-                NSFontAttributeName: [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium],
-                NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.78 green:0.84 blue:0.92 alpha:0.95]
-            }];
-    quitBtn.frame = NSMakeRect(kPanelW - pad - 50.0, footY, 50.0, 23.0);
+    quitBtn.bezelStyle = NSBezelStyleRounded;
+    quitBtn.controlSize = NSControlSizeSmall;
+    quitBtn.frame = NSMakeRect(kPanelW - pad - 50.0, footY, 50.0, 22.0);
     [vev addSubview:quitBtn];
+
+    [self refreshDynamicChromeForDark:view_is_dark(vev)];
 }
 
 - (void)setupStatusItem {
@@ -863,11 +972,8 @@ static void on_core_log_trampoline(const char *ts, const char *msg, void *ctx) {
         return;
     }
 
-    if (self.panel.isVisible) {
-        [self hidePanel];
-    } else {
-        [self showPanel];
-    }
+    if (self.panel.isVisible) [self hidePanel];
+    else [self showPanel];
 }
 
 - (void)togglePanelAction:(id)sender {
@@ -953,13 +1059,6 @@ static void on_core_log_trampoline(const char *ts, const char *msg, void *ctx) {
 }
 
 - (void)applySnapshot:(agrypnia_snapshot_t)s {
-    NSColor *emerald = [NSColor colorWithSRGBRed:0.20 green:0.88 blue:0.68 alpha:1.0];
-    NSColor *cyan    = [NSColor colorWithSRGBRed:0.24 green:0.80 blue:0.98 alpha:1.0];
-    NSColor *amber   = [NSColor colorWithSRGBRed:0.98 green:0.72 blue:0.24 alpha:1.0];
-    NSColor *coral   = [NSColor colorWithSRGBRed:0.98 green:0.38 blue:0.40 alpha:1.0];
-    NSColor *slate   = [NSColor colorWithSRGBRed:0.52 green:0.60 blue:0.72 alpha:1.0];
-
-    /* Status bar */
     NSStatusBarButton *btn = self.statusItem.button;
     btn.image = make_menubar_icon(s.phase);
     if (s.phase == AGRYPNIA_PHASE_PD_DEBOUNCE && s.grace_remaining_sec > 0) {
@@ -969,7 +1068,6 @@ static void on_core_log_trampoline(const char *ts, const char *msg, void *ctx) {
         btn.title = @"";
     }
 
-    /* Header & Hero */
     self.emblemView.phase = s.phase;
     [self.emblemView setNeedsDisplay:YES];
 
@@ -983,44 +1081,43 @@ static void on_core_log_trampoline(const char *ts, const char *msg, void *ctx) {
     /* Tile 1: Power */
     self.tilePower.value = s.ac_attached ? @"AC Attached" : @"On Battery";
     self.tilePower.caption = s.ac_attached ? @"ExternalConnected=Yes" : @"ExternalConnected=No";
-    self.tilePower.dotColor = s.ac_attached ? emerald : amber;
+    self.tilePower.dotPhase = s.ac_attached ? AGRYPNIA_PHASE_VIGIL_ARMED : AGRYPNIA_PHASE_PD_DEBOUNCE;
     [self.tilePower setNeedsDisplay:YES];
 
     /* Tile 2: Clamshell */
     self.tileLid.value = s.lid_closed ? @"Lid Closed" : @"Lid Open";
     self.tileLid.caption = s.lid_closed ? @"AppleClamshellState=1" : @"AppleClamshellState=0";
-    self.tileLid.dotColor = s.lid_closed ? cyan : slate;
+    self.tileLid.dotPhase = s.lid_closed ? AGRYPNIA_PHASE_VIGIL_CLOSED : AGRYPNIA_PHASE_STANDBY_BATTERY;
     [self.tileLid setNeedsDisplay:YES];
 
     /* Tile 3: Global Sleep Gate */
     self.tileSleep.value = s.sleep_disabled ? @"Blocked (1)" : @"Native (0)";
     self.tileSleep.caption = s.sleep_disabled ? @"pmset disablesleep 1!" : @"SleepDisabled=No";
-    self.tileSleep.dotColor = s.sleep_disabled ? coral : emerald;
+    self.tileSleep.dotPhase = s.sleep_disabled ? AGRYPNIA_PHASE_ENTITLEMENT_ERROR : AGRYPNIA_PHASE_VIGIL_ARMED;
     [self.tileSleep setNeedsDisplay:YES];
 
     /* Tile 4: Display Topology */
     if (s.external_displays > 0) {
         self.tileDisplay.value = [NSString stringWithFormat:@"External +%u", s.external_displays];
         self.tileDisplay.caption = s.desktop_mode ? @"DesktopMode=Yes" : @"CGExternalActive";
-        self.tileDisplay.dotColor = cyan;
+        self.tileDisplay.dotPhase = AGRYPNIA_PHASE_VIGIL_CLOSED;
     } else {
         self.tileDisplay.value = @"Internal Only";
         self.tileDisplay.caption = [NSString stringWithFormat:@"DesktopMode=No · %u CG", s.total_displays];
-        self.tileDisplay.dotColor = slate;
+        self.tileDisplay.dotPhase = AGRYPNIA_PHASE_STANDBY_BATTERY;
     }
     [self.tileDisplay setNeedsDisplay:YES];
 }
 
 - (void)renderPreviewToPath:(NSString *)outPath {
-    /* Composite the actual live AppKit panel view at 2x Retina over a dark studio card backdrop */
+    bool dark = view_is_dark(self.panelRoot);
     CGFloat margin = 28.0;
     CGFloat cw = kPanelW + margin * 2.0;
     CGFloat ch = kPanelH + margin * 2.0;
     int pxW = (int)(cw * 2.0);
     int pxH = (int)(ch * 2.0);
 
-    NSBitmapImageRep *panelRep = [self.panelRoot bitmapImageRepForCachingDisplayInRect:self.panelRoot.bounds];
-    panelRep = [[NSBitmapImageRep alloc]
+    NSBitmapImageRep *panelRep = [[NSBitmapImageRep alloc]
         initWithBitmapDataPlanes:NULL
                       pixelsWide:(NSInteger)(kPanelW * 2.0)
                       pixelsHigh:(NSInteger)(kPanelH * 2.0)
@@ -1053,45 +1150,42 @@ static void on_core_log_trampoline(const char *ts, const char *msg, void *ctx) {
     CGContextRef ctx = gctx.CGContext;
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
 
-    /* Subtle obsidian-indigo studio wallpaper gradient behind frosted HUD */
-    CGFloat bgCols[] = {
-        0.055, 0.082, 0.145, 1.0,
-        0.028, 0.036, 0.068, 1.0
-    };
-    CGGradientRef bgGrad = CGGradientCreateWithColorComponents(cs, bgCols, (CGFloat[]){0.0, 1.0}, 2);
-    CGContextDrawLinearGradient(ctx, bgGrad, CGPointMake(0, ch), CGPointMake(cw, 0), 0);
-    CGGradientRelease(bgGrad);
+    /* Studio backdrop matching Light or Dark macOS desktop ambiance */
+    if (dark) {
+        CGFloat bgCols[] = { 0.065, 0.095, 0.165, 1.0, 0.032, 0.042, 0.075, 1.0 };
+        CGGradientRef bgGrad = CGGradientCreateWithColorComponents(cs, bgCols, (CGFloat[]){0.0, 1.0}, 2);
+        CGContextDrawLinearGradient(ctx, bgGrad, CGPointMake(0, ch), CGPointMake(cw, 0), 0);
+        CGGradientRelease(bgGrad);
+    } else {
+        CGFloat bgCols[] = { 0.87, 0.91, 0.96, 1.0, 0.79, 0.85, 0.93, 1.0 };
+        CGGradientRef bgGrad = CGGradientCreateWithColorComponents(cs, bgCols, (CGFloat[]){0.0, 1.0}, 2);
+        CGContextDrawLinearGradient(ctx, bgGrad, CGPointMake(0, ch), CGPointMake(cw, 0), 0);
+        CGGradientRelease(bgGrad);
+    }
 
-    /* Soft atmospheric aurora glow behind frosted panel */
-    CGFloat glowCols[] = {
-        0.12, 0.72, 0.64, 0.22,
-        0.10, 0.42, 0.80, 0.08,
-        0.00, 0.00, 0.00, 0.00
-    };
-    CGGradientRef glowGrad = CGGradientCreateWithColorComponents(cs, glowCols, (CGFloat[]){0.0, 0.48, 1.0}, 3);
-    CGContextDrawRadialGradient(ctx, glowGrad,
-                                CGPointMake(cw * 0.34, ch * 0.72), 10.0,
-                                CGPointMake(cw * 0.34, ch * 0.72), cw * 0.65, 0);
-    CGGradientRelease(glowGrad);
-
-    /* Panel drop shadow + dark frosted backing */
     CGRect pRect = CGRectMake(margin, margin, kPanelW, kPanelH);
     CGContextSaveGState(ctx);
-    CGColorRef shCol = CGColorCreate(cs, (CGFloat[]){0.0, 0.0, 0.0, 0.55});
+    CGFloat shAlpha = dark ? 0.55 : 0.20;
+    CGColorRef shCol = CGColorCreate(cs, (CGFloat[]){0.0, 0.0, 0.0, shAlpha});
     CGContextSetShadowWithColor(ctx, CGSizeMake(0, -10.0), 26.0, shCol);
     NSBezierPath *panelClip = [NSBezierPath bezierPathWithRoundedRect:pRect xRadius:18.0 yRadius:18.0];
-    [[NSColor colorWithSRGBRed:0.06 green:0.08 blue:0.13 alpha:0.94] setFill];
+    NSColor *backing = dark
+        ? [NSColor colorWithSRGBRed:0.13 green:0.14 blue:0.17 alpha:0.96]
+        : [NSColor colorWithSRGBRed:0.95 green:0.96 blue:0.98 alpha:0.95];
+    [backing setFill];
     [panelClip fill];
     CGColorRelease(shCol);
     CGContextRestoreGState(ctx);
 
-    /* Draw live rendered AppKit panel inside rounded clip */
     CGContextSaveGState(ctx);
     [panelClip addClip];
     [panelRep drawInRect:pRect];
     CGContextRestoreGState(ctx);
 
-    [[NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.14] setStroke];
+    NSColor *rim = dark
+        ? [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.14]
+        : [NSColor colorWithSRGBRed:0.0 green:0.0 blue:0.0 alpha:0.10];
+    [rim setStroke];
     panelClip.lineWidth = 1.0;
     [panelClip stroke];
 
@@ -1121,12 +1215,12 @@ static void on_core_log_trampoline(const char *ts, const char *msg, void *ctx) {
     [self applySnapshot:initSnap];
 
     if (self.previewOutputPath.length > 0) {
-        /* Let initial dispatch_async log lines flush, render preview, then quit cleanly */
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)),
                        dispatch_get_main_queue(), ^{
             agrypnia_snapshot_t snap;
             agrypnia_query_snapshot(&snap);
             [self applySnapshot:snap];
+            [self refreshDynamicChromeForDark:view_is_dark(self.panelRoot)];
             [self.panelRoot layoutSubtreeIfNeeded];
             [self renderPreviewToPath:self.previewOutputPath];
             agrypnia_engine_stop();
@@ -1172,16 +1266,17 @@ static void print_usage(const char *prog) {
             "  %s --check                Run powerd entitlement & SkyLight self-check\n"
             "\n"
             "Options:\n"
-            "  --daemon                  Headless daemon mode (no AppKit initialization)\n"
-            "  --show                    Open HUD panel immediately on GUI launch\n"
-            "  --ac-grace <sec>          USB-C PD debounce on battery drop while closed (default: 10)\n"
-            "  --display-settle <sec>    Delay before sleeping internal panel on close (default: 3)\n"
-            "  --no-display-sleep        Disable internal display idle request on lid close\n"
-            "  --log <path>              Append headless daemon logs to file\n"
-            "  --verbose                 Verbose event logging\n"
-            "  --render-preview <png>    Render 2x Retina preview of live AppKit HUD and exit\n"
-            "  --version                 Print version\n"
-            "  -h, --help                Show this help\n",
+            "  --daemon                      Headless daemon mode (no AppKit initialization)\n"
+            "  --show                        Open popover panel immediately on GUI launch\n"
+            "  --ac-grace <sec>              USB-C PD debounce on battery drop while closed (default: 10)\n"
+            "  --display-settle <sec>        Delay before sleeping internal panel on close (default: 3)\n"
+            "  --no-display-sleep            Disable internal display idle request on lid close\n"
+            "  --log <path>                  Append headless daemon logs to file\n"
+            "  --verbose                     Verbose event logging\n"
+            "  --render-preview <png>        Render 2x Retina preview of live AppKit HUD and exit\n"
+            "  --preview-appearance <l|d>    Force light or dark appearance for --render-preview\n"
+            "  --version                     Print version\n"
+            "  -h, --help                    Show this help\n",
             AGRYPNIA_VERSION, prog, prog, prog, prog);
 }
 
@@ -1191,32 +1286,33 @@ int main(int argc, char **argv) {
     bool do_check = false;
     bool show_panel = false;
     const char *preview_path = NULL;
+    const char *preview_app = NULL;
     agrypnia_config_t cfg = agrypnia_default_config();
 
-    /* Strip macOS LaunchServices -psn_* argument before getopt_long */
     int clean_argc = 0;
     char **clean_argv = calloc((size_t)argc + 1, sizeof(char *));
     for (int i = 0; i < argc; i++) {
         if (i > 0 && strncmp(argv[i], "-psn_", 5) == 0) {
-            show_panel = true; /* Launched from Finder/Spotlight */
+            show_panel = true;
             continue;
         }
         clean_argv[clean_argc++] = argv[i];
     }
 
     static const struct option long_opts[] = {
-        {"daemon",           no_argument,       NULL, 'D'},
-        {"show",             no_argument,       NULL, 'S'},
-        {"ac-grace",         required_argument, NULL, 'g'},
-        {"display-settle",   required_argument, NULL, 'd'},
-        {"no-display-sleep", no_argument,       NULL, 'N'},
-        {"log",              required_argument, NULL, 'l'},
-        {"verbose",          no_argument,       NULL, 'v'},
-        {"status",           no_argument,       NULL, 's'},
-        {"check",            no_argument,       NULL, 'c'},
-        {"render-preview",   required_argument, NULL, 'P'},
-        {"version",          no_argument,       NULL, 'V'},
-        {"help",             no_argument,       NULL, 'h'},
+        {"daemon",             no_argument,       NULL, 'D'},
+        {"show",               no_argument,       NULL, 'S'},
+        {"ac-grace",           required_argument, NULL, 'g'},
+        {"display-settle",     required_argument, NULL, 'd'},
+        {"no-display-sleep",   no_argument,       NULL, 'N'},
+        {"log",                required_argument, NULL, 'l'},
+        {"verbose",            no_argument,       NULL, 'v'},
+        {"status",             no_argument,       NULL, 's'},
+        {"check",              no_argument,       NULL, 'c'},
+        {"render-preview",     required_argument, NULL, 'P'},
+        {"preview-appearance", required_argument, NULL, 'A'},
+        {"version",            no_argument,       NULL, 'V'},
+        {"help",               no_argument,       NULL, 'h'},
         {NULL, 0, NULL, 0},
     };
 
@@ -1239,6 +1335,7 @@ int main(int argc, char **argv) {
             case 's': do_status = true; break;
             case 'c': do_check = true; break;
             case 'P': preview_path = optarg; break;
+            case 'A': preview_app = optarg; break;
             case 'V':
                 printf("Agrypnia %s\n", AGRYPNIA_VERSION);
                 free(clean_argv);
@@ -1252,12 +1349,10 @@ int main(int argc, char **argv) {
     }
     free(clean_argv);
 
-    /* Pure headless C11 paths — NSApplication never initialized */
     if (do_status) return agrypnia_cli_status();
     if (do_check)  return agrypnia_cli_check();
     if (daemon_mode) return agrypnia_cli_daemon(&cfg);
 
-    /* AppKit GUI path */
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
@@ -1266,6 +1361,9 @@ int main(int argc, char **argv) {
         delegate.showPanelOnLaunch = show_panel;
         if (preview_path) {
             delegate.previewOutputPath = [NSString stringWithUTF8String:preview_path];
+        }
+        if (preview_app) {
+            delegate.previewAppearance = [NSString stringWithUTF8String:preview_app];
         }
         app.delegate = delegate;
         [app run];

@@ -1,5 +1,5 @@
 CC         := clang
-VERSION    := 1.0.0
+VERSION    := 1.0.1
 ARCHFLAGS  ?= -arch arm64 -arch x86_64
 CFLAGS     := -O2 -std=c11 $(ARCHFLAGS) -Wall -Wextra -Werror -Wpedantic
 OBJCFLAGS  := -O2 -fobjc-arc $(ARCHFLAGS) -Wall -Wextra -Werror
@@ -60,7 +60,8 @@ status: app
 
 preview: app
 	@mkdir -p assets
-	$(BIN_PATH) --render-preview assets/preview.png
+	$(BIN_PATH) --preview-appearance light --render-preview assets/preview-light.png
+	$(BIN_PATH) --preview-appearance dark --render-preview assets/preview-dark.png
 
 install-app: app
 	./install.sh --app
