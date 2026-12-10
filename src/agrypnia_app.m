@@ -366,7 +366,7 @@ static NSImage *make_menubar_icon(agrypnia_phase_t phase) {
     } else if (self.snap.dark_wake) {
         subLine = @"Promoting FullWake for virtual display...";
     } else if (self.vdispStatus.active) {
-        uint32_t hz = self.vdispStatus.refresh_hz > 0 ? self.vdispStatus.refresh_hz : 120;
+        uint32_t hz = self.vdispStatus.refresh_hz > 0 ? self.vdispStatus.refresh_hz : 144;
         subLine = [NSString stringWithFormat:@"Virtual %ux%u@%uHz · Built-in panel OFF",
                    self.vdispStatus.width, self.vdispStatus.height, hz];
     } else {
@@ -1138,7 +1138,7 @@ static void on_core_log_trampoline(const char *ts, const char *msg, void *ctx) {
         self.tileWake.caption = [NSString stringWithFormat:@"DarkWake -> Full · 0x%x", s.sys_caps];
         self.tileWake.dotPhase = AGRYPNIA_PHASE_VIGIL_DARKWAKE;
     } else if (vs.active) {
-        uint32_t hz = vs.refresh_hz > 0 ? vs.refresh_hz : 120;
+        uint32_t hz = vs.refresh_hz > 0 ? vs.refresh_hz : 144;
         self.tileWake.value = [NSString stringWithFormat:@"Virtual %uHz", hz];
         self.tileWake.caption = [NSString stringWithFormat:@"%ux%u · Panel OFF",
                                  vs.width, vs.height];

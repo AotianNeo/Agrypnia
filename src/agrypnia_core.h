@@ -28,7 +28,7 @@
 extern "C" {
 #endif
 
-#define AGRYPNIA_VERSION "1.3.3"
+#define AGRYPNIA_VERSION "1.3.4"
 
 typedef enum {
     AGRYPNIA_PHASE_PAUSED = 0,
