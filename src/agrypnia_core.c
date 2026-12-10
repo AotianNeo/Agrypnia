@@ -1,19 +1,17 @@
 /*
- * Agrypnia — Sovereign Closed-Lid Vigil Engine for macOS (Pure C11 Core)
+ * Agrypnia — Sovereign Closed-Lid & DarkWake Vigil Engine (Pure C11 Core)
  *
  * Copyright (c) 2026 AotianNeo. MIT License.
  */
 
 #include "agrypnia_core.h"
 
-#include <CoreGraphics/CoreGraphics.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/ps/IOPSKeys.h>
 #include <IOKit/ps/IOPowerSources.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 
-#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -29,17 +27,19 @@
 #define KEY_APPLE_CLAMSHELL_CAUSES    CFSTR("AppleClamshellCausesSleep")
 #define KEY_SLEEP_DISABLED            CFSTR("SleepDisabled")
 #define KEY_DESKTOP_MODE              CFSTR("DesktopMode")
+#define KEY_SYSTEM_CAPABILITIES       CFSTR("System Capabilities")
 #define KEY_EXTERNAL_CONNECTED        CFSTR("ExternalConnected")
 #define KEY_ASSERT_PID                CFSTR("AssertPID")
-#define ASSERTION_NAME                CFSTR("Agrypnia: AC closed-lid vigil")
+
+#define TYPE_NETWORK_CLIENT_ACTIVE    CFSTR("NetworkClientActive")
+#define ASSERTION_NAME_LID            CFSTR("Agrypnia: AC closed-lid & DarkWake vigil")
+#define ASSERTION_NAME_NET            CFSTR("Agrypnia: DarkWake network keep-alive")
 
 #ifdef kIOMainPortDefault
 #define AGRYPNIA_IO_PORT kIOMainPortDefault
 #else
 #define AGRYPNIA_IO_PORT MACH_PORT_NULL
 #endif
-
-typedef int32_t (*sls_request_displays_idle_fn)(void);
 
 /* Engine state (confined to main CFRunLoop thread) */
 static agrypnia_config_t g_cfg;
@@ -59,22 +59,19 @@ static io_object_t g_batt_notif = IO_OBJECT_NULL;
 static CFRunLoopSourceRef g_ps_source = NULL;
 
 static IOPMAssertionID g_assertion_id = kIOPMNullAssertionID;
+static IOPMAssertionID g_network_assertion_id = kIOPMNullAssertionID;
 static IOReturn g_last_error = kIOReturnSuccess;
 
 static CFRunLoopTimerRef g_ac_grace_timer = NULL;
 static CFRunLoopTimerRef g_grace_tick_timer = NULL;
 static CFAbsoluteTime g_grace_deadline = 0;
 
-static CFRunLoopTimerRef g_display_settle_timer = NULL;
-
 static bool g_last_ac = false;
 static bool g_last_lid_closed = false;
+static bool g_last_dark_wake = false;
 
 static int g_sig_pipe[2] = {-1, -1};
 static CFFileDescriptorRef g_sig_cfd = NULL;
-
-static sls_request_displays_idle_fn g_sls_displays_idle = NULL;
-static bool g_sls_loaded = false;
 
 /* -------------------------------------------------------------------------- */
 /* Logging                                                                    */
@@ -116,7 +113,7 @@ static void core_log(bool debug_only, const char *fmt, ...) {
 }
 
 /* -------------------------------------------------------------------------- */
-/* IOKit & Display Hardware Readers                                           */
+/* IOKit Hardware State Readers                                               */
 /* -------------------------------------------------------------------------- */
 
 static bool read_io_bool_prop(io_service_t svc, CFStringRef key, bool *out_val) {
@@ -131,6 +128,26 @@ static bool read_io_bool_prop(io_service_t svc, CFStringRef key, bool *out_val) 
     if (CFGetTypeID(val) == CFBooleanGetTypeID()) {
         *out_val = CFBooleanGetValue((CFBooleanRef)val);
         ok = true;
+    }
+    CFRelease(val);
+    return ok;
+}
+
+static bool read_io_u32_prop(io_service_t svc, CFStringRef key, uint32_t *out_val) {
+    if (svc == IO_OBJECT_NULL) {
+        return false;
+    }
+    CFTypeRef val = IORegistryEntryCreateCFProperty(svc, key, kCFAllocatorDefault, 0);
+    if (!val) {
+        return false;
+    }
+    bool ok = false;
+    if (CFGetTypeID(val) == CFNumberGetTypeID()) {
+        int64_t tmp = 0;
+        if (CFNumberGetValue((CFNumberRef)val, kCFNumberSInt64Type, &tmp)) {
+            *out_val = (uint32_t)tmp;
+            ok = true;
+        }
     }
     CFRelease(val);
     return ok;
@@ -154,6 +171,17 @@ static bool is_lid_closed(void) {
         return closed;
     }
     return false;
+}
+
+static uint32_t read_system_capabilities(void) {
+    uint32_t caps = kIOPMSystemCapabilityCPU | kIOPMSystemCapabilityGraphics;
+    read_io_u32_prop(g_root_domain, KEY_SYSTEM_CAPABILITIES, &caps);
+    return caps;
+}
+
+static bool is_dark_wake(uint32_t caps) {
+    return (caps & kIOPMSystemCapabilityCPU) != 0 &&
+           (caps & kIOPMSystemCapabilityGraphics) == 0;
 }
 
 static bool is_ac_attached_iops(void) {
@@ -183,35 +211,6 @@ static bool is_desktop_mode(void) {
     return false;
 }
 
-static bool has_external_display(uint32_t *out_total, uint32_t *out_external) {
-    uint32_t total = 0;
-    uint32_t ext_cnt = 0;
-
-    if (is_desktop_mode()) {
-        ext_cnt = 1;
-    }
-
-    CGDirectDisplayID displays[16];
-    uint32_t cg_count = 0;
-    if (CGGetOnlineDisplayList(16, displays, &cg_count) == kCGErrorSuccess && cg_count > 0) {
-        total = cg_count;
-        uint32_t cg_ext = 0;
-        for (uint32_t i = 0; i < cg_count; i++) {
-            if (!CGDisplayIsBuiltin(displays[i])) {
-                cg_ext++;
-            }
-        }
-        if (cg_ext > ext_cnt) {
-            ext_cnt = cg_ext;
-        }
-    }
-
-    if (out_total) *out_total = total;
-    if (out_external) *out_external = ext_cnt;
-    return ext_cnt > 0;
-}
-
-/* Check if another process (e.g. headless LaunchDaemon) holds AppliesOnLidClose */
 static bool find_external_lid_assertion(int *out_pid, char *out_name, size_t name_sz) {
     int self_pid = (int)getpid();
     bool found = false;
@@ -268,49 +267,7 @@ static bool find_external_lid_assertion(int *out_pid, char *out_name, size_t nam
 }
 
 /* -------------------------------------------------------------------------- */
-/* Native Display Idle (SkyLight -> IODisplayWrangler fallback)               */
-/* -------------------------------------------------------------------------- */
-
-static bool load_skylight_symbol(void) {
-    if (!g_sls_loaded) {
-        g_sls_loaded = true;
-        void *handle = dlopen(
-            "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight",
-            RTLD_LAZY | RTLD_LOCAL);
-        if (handle) {
-            void *sym = dlsym(handle, "SLSDisplayManagerRequestDisplaysIdle");
-            if (sym) {
-                memcpy(&g_sls_displays_idle, &sym, sizeof(g_sls_displays_idle));
-            }
-        }
-    }
-    return g_sls_displays_idle != NULL;
-}
-
-static void request_displays_idle(void) {
-    if (load_skylight_symbol()) {
-        int32_t rc = g_sls_displays_idle();
-        if (rc == 0) {
-            core_log(false, "Internal panel idled via SLSDisplayManagerRequestDisplaysIdle");
-            return;
-        }
-        core_log(false, "SLSDisplayManagerRequestDisplaysIdle returned %d; falling back to IODisplayWrangler", rc);
-    }
-
-    io_registry_entry_t wrangler = IORegistryEntryFromPath(
-        AGRYPNIA_IO_PORT, "IOService:/IOResources/IODisplayWrangler");
-    if (wrangler != IO_OBJECT_NULL) {
-        kern_return_t kr = IORegistryEntrySetCFProperty(
-            wrangler, CFSTR("IORequestIdle"), kCFBooleanTrue);
-        IOObjectRelease(wrangler);
-        core_log(false, "IODisplayWrangler IORequestIdle returned 0x%x", kr);
-    } else {
-        core_log(false, "Unable to idle display: neither SkyLight nor IODisplayWrangler available");
-    }
-}
-
-/* -------------------------------------------------------------------------- */
-/* powerd AppliesOnLidClose Assertion Management                              */
+/* powerd Assertion Management (AppliesOnLidClose + DarkWake Network)         */
 /* -------------------------------------------------------------------------- */
 
 static IOReturn create_lid_assertion(IOPMAssertionID *out_id) {
@@ -323,13 +280,23 @@ static IOReturn create_lid_assertion(IOPMAssertionID *out_id) {
     }
 
     CFDictionarySetValue(props, kIOPMAssertionTypeKey, kIOPMAssertionTypePreventSystemSleep);
-    CFDictionarySetValue(props, kIOPMAssertionNameKey, ASSERTION_NAME);
+    CFDictionarySetValue(props, kIOPMAssertionNameKey, ASSERTION_NAME_LID);
     CFDictionarySetValue(props, KEY_APPLIES_ON_LID_CLOSE, kCFBooleanTrue);
 
     IOPMAssertionID aid = kIOPMNullAssertionID;
     IOReturn ret = IOPMAssertionCreateWithProperties(props, &aid);
     CFRelease(props);
 
+    if (ret == kIOReturnSuccess) {
+        *out_id = aid;
+    }
+    return ret;
+}
+
+static IOReturn create_network_assertion(IOPMAssertionID *out_id) {
+    IOPMAssertionID aid = kIOPMNullAssertionID;
+    IOReturn ret = IOPMAssertionCreateWithName(
+        TYPE_NETWORK_CLIENT_ACTIVE, kIOPMAssertionLevelOn, ASSERTION_NAME_NET, &aid);
     if (ret == kIOReturnSuccess) {
         *out_id = aid;
     }
@@ -350,41 +317,79 @@ static bool verify_assertion_alive(IOPMAssertionID aid) {
     return ret == kIOReturnSuccess;
 }
 
-static void ensure_assertion_held(const char *reason) {
-    if (g_assertion_id != kIOPMNullAssertionID) {
-        if (verify_assertion_alive(g_assertion_id)) {
+static void release_network_assertion(const char *reason) {
+    if (g_network_assertion_id == kIOPMNullAssertionID) {
+        return;
+    }
+    IOPMAssertionID old_id = g_network_assertion_id;
+    IOReturn ret = IOPMAssertionRelease(old_id);
+    g_network_assertion_id = kIOPMNullAssertionID;
+    core_log(true, "Released NetworkClientActive #%u (ret=0x%x) [%s]", old_id, ret, reason);
+}
+
+static void ensure_network_assertion_held(const char *reason) {
+    if (!g_cfg.keep_network) {
+        release_network_assertion("disabled");
+        return;
+    }
+    if (g_network_assertion_id != kIOPMNullAssertionID) {
+        if (verify_assertion_alive(g_network_assertion_id)) {
             return;
         }
-        core_log(false, "Assertion #%u invalidated (powerd restart?), re-acquiring", g_assertion_id);
-        g_assertion_id = kIOPMNullAssertionID;
-    }
-
-    /* Do not double-hold if an external daemon (e.g. LaunchDaemon) already owns vigil */
-    int ext_pid = -1;
-    char ext_name[128] = {0};
-    if (find_external_lid_assertion(&ext_pid, ext_name, sizeof(ext_name))) {
-        core_log(true, "External vigil assertion active (pid=%d \"%s\"); deferring ownership",
-                 ext_pid, ext_name);
-        g_last_error = kIOReturnSuccess;
-        return;
+        g_network_assertion_id = kIOPMNullAssertionID;
     }
 
     IOPMAssertionID aid = kIOPMNullAssertionID;
-    IOReturn ret = create_lid_assertion(&aid);
-    g_last_error = ret;
+    IOReturn ret = create_network_assertion(&aid);
     if (ret == kIOReturnSuccess) {
-        g_assertion_id = aid;
-        core_log(false, "Vigil armed — AppliesOnLidClose assertion #%u [%s]", aid, reason);
-    } else if (ret == kIOReturnNotPrivileged) {
-        core_log(false,
-                 "Denied (0x%x): requires com.apple.private.iokit.assertonlidclose + SIP/AMFI disabled",
-                 ret);
+        g_network_assertion_id = aid;
+        core_log(false, "DarkWake network armed — NetworkClientActive #%u [%s]", aid, reason);
     } else {
-        core_log(false, "IOPMAssertionCreateWithProperties failed: 0x%x", ret);
+        core_log(false, "NetworkClientActive failed: 0x%x", ret);
     }
 }
 
-static void release_assertion(const char *reason) {
+static void ensure_assertions_held(const char *reason) {
+    if (g_assertion_id != kIOPMNullAssertionID) {
+        if (!verify_assertion_alive(g_assertion_id)) {
+            core_log(false, "Assertion #%u invalidated (powerd restart?), re-acquiring", g_assertion_id);
+            g_assertion_id = kIOPMNullAssertionID;
+        }
+    }
+
+    if (g_assertion_id == kIOPMNullAssertionID) {
+        int ext_pid = -1;
+        char ext_name[128] = {0};
+        if (find_external_lid_assertion(&ext_pid, ext_name, sizeof(ext_name))) {
+            core_log(true, "External vigil active (pid=%d \"%s\"); deferring lid assertion",
+                     ext_pid, ext_name);
+            g_last_error = kIOReturnSuccess;
+            release_network_assertion("deferred-to-daemon");
+            return;
+        }
+
+        IOPMAssertionID aid = kIOPMNullAssertionID;
+        IOReturn ret = create_lid_assertion(&aid);
+        g_last_error = ret;
+        if (ret == kIOReturnSuccess) {
+            g_assertion_id = aid;
+            core_log(false, "Vigil armed — AppliesOnLidClose #%u [%s]", aid, reason);
+        } else if (ret == kIOReturnNotPrivileged) {
+            core_log(false,
+                     "Denied (0x%x): requires com.apple.private.iokit.assertonlidclose + SIP/AMFI off",
+                     ret);
+            return;
+        } else {
+            core_log(false, "IOPMAssertionCreateWithProperties failed: 0x%x", ret);
+            return;
+        }
+    }
+
+    ensure_network_assertion_held(reason);
+}
+
+static void release_all_assertions(const char *reason) {
+    release_network_assertion(reason);
     if (g_assertion_id == kIOPMNullAssertionID) {
         return;
     }
@@ -407,6 +412,8 @@ void agrypnia_query_snapshot(agrypnia_snapshot_t *out_snap) {
     out_snap->ac_attached = is_ac_attached();
     out_snap->ac_iops = is_ac_attached_iops();
     out_snap->lid_closed = is_lid_closed();
+    out_snap->sys_caps = read_system_capabilities();
+    out_snap->dark_wake = is_dark_wake(out_snap->sys_caps);
     out_snap->desktop_mode = is_desktop_mode();
     out_snap->causes_sleep = true;
     out_snap->sleep_disabled = false;
@@ -414,10 +421,10 @@ void agrypnia_query_snapshot(agrypnia_snapshot_t *out_snap) {
     read_io_bool_prop(g_root_domain, KEY_APPLE_CLAMSHELL_CAUSES, &out_snap->causes_sleep);
     read_io_bool_prop(g_root_domain, KEY_SLEEP_DISABLED, &out_snap->sleep_disabled);
 
-    has_external_display(&out_snap->total_displays, &out_snap->external_displays);
-
     out_snap->holding_assertion = (g_assertion_id != kIOPMNullAssertionID);
     out_snap->assertion_id = g_assertion_id;
+    out_snap->holding_network = (g_network_assertion_id != kIOPMNullAssertionID);
+    out_snap->network_assertion_id = g_network_assertion_id;
     out_snap->last_error = g_last_error;
 
     out_snap->external_assertion = find_external_lid_assertion(
@@ -435,7 +442,13 @@ void agrypnia_query_snapshot(agrypnia_snapshot_t *out_snap) {
     } else if (out_snap->grace_remaining_sec > 0) {
         out_snap->phase = AGRYPNIA_PHASE_PD_DEBOUNCE;
     } else if (out_snap->holding_assertion) {
-        out_snap->phase = out_snap->lid_closed ? AGRYPNIA_PHASE_VIGIL_CLOSED : AGRYPNIA_PHASE_VIGIL_ARMED;
+        if (out_snap->dark_wake) {
+            out_snap->phase = AGRYPNIA_PHASE_VIGIL_DARKWAKE;
+        } else if (out_snap->lid_closed) {
+            out_snap->phase = AGRYPNIA_PHASE_VIGIL_CLOSED;
+        } else {
+            out_snap->phase = AGRYPNIA_PHASE_VIGIL_ARMED;
+        }
     } else if (out_snap->external_assertion) {
         out_snap->phase = AGRYPNIA_PHASE_EXTERNAL_DAEMON;
     } else {
@@ -451,7 +464,7 @@ static void notify_state_observer(void) {
 }
 
 /* -------------------------------------------------------------------------- */
-/* One-Shot & Countdown CFRunLoop Timers                                      */
+/* Optional Multi-Port GaN PD Debounce Timer                                  */
 /* -------------------------------------------------------------------------- */
 
 static void cancel_timer(CFRunLoopTimerRef *timer_ptr) {
@@ -484,7 +497,7 @@ static void on_ac_grace_timeout(CFRunLoopTimerRef timer, void *info) {
     if (!ac) {
         core_log(false, "AC loss confirmed after %ds (lid=%s) -> releasing for native kernel sleep",
                  g_cfg.ac_grace_sec, closed ? "closed" : "open");
-        release_assertion("ac-loss-confirmed");
+        release_all_assertions("ac-loss-confirmed");
     } else {
         core_log(false, "AC restored before debounce elapsed -> maintaining vigil");
     }
@@ -508,48 +521,7 @@ static void schedule_ac_grace_timer(void) {
         CFRunLoopAddTimer(CFRunLoopGetCurrent(), g_grace_tick_timer, kCFRunLoopDefaultMode);
     }
 
-    core_log(false, "AC dropped while closed -> %ds USB-C PD debounce active", g_cfg.ac_grace_sec);
-}
-
-static void on_display_settle_timeout(CFRunLoopTimerRef timer, void *info) {
-    (void)timer;
-    (void)info;
-    cancel_timer(&g_display_settle_timer);
-
-    if (!g_cfg.enabled || !g_cfg.sleep_internal_display) {
-        return;
-    }
-
-    bool ac = is_ac_attached();
-    bool closed = is_lid_closed();
-    uint32_t total = 0, ext = 0;
-    bool has_ext = has_external_display(&total, &ext);
-
-    if (ac && closed && !has_ext) {
-        core_log(false, "Closed on AC with internal panel only (%ds settle) -> sleeping display",
-                 g_cfg.display_settle_sec);
-        request_displays_idle();
-    } else {
-        core_log(true, "Display idle skipped (ac=%d closed=%d total=%u ext=%u)",
-                 ac, closed, total, ext);
-    }
-    notify_state_observer();
-}
-
-static void schedule_display_settle_timer(void) {
-    if (!g_cfg.sleep_internal_display || g_cfg.display_settle_sec < 0) {
-        return;
-    }
-    cancel_timer(&g_display_settle_timer);
-    if (g_cfg.display_settle_sec == 0) {
-        on_display_settle_timeout(NULL, NULL);
-        return;
-    }
-    CFAbsoluteTime fire = CFAbsoluteTimeGetCurrent() + (CFAbsoluteTime)g_cfg.display_settle_sec;
-    g_display_settle_timer = CFRunLoopTimerCreate(
-        kCFAllocatorDefault, fire, 0, 0, 0, on_display_settle_timeout, NULL);
-    CFRunLoopAddTimer(CFRunLoopGetCurrent(), g_display_settle_timer, kCFRunLoopDefaultMode);
-    core_log(true, "Armed display settle timer (%ds)", g_cfg.display_settle_sec);
+    core_log(false, "AC dropped while closed -> %ds GaN PD debounce active", g_cfg.ac_grace_sec);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -559,18 +531,23 @@ static void schedule_display_settle_timer(void) {
 static void evaluate_policy(const char *trigger) {
     bool ac = is_ac_attached();
     bool closed = is_lid_closed();
+    uint32_t caps = read_system_capabilities();
+    bool dw = is_dark_wake(caps);
 
-    bool state_changed = (!g_initialized || ac != g_last_ac || closed != g_last_lid_closed);
-    bool lid_just_closed = (closed && (!g_initialized || !g_last_lid_closed));
+    bool state_changed = (!g_initialized ||
+                          ac != g_last_ac ||
+                          closed != g_last_lid_closed ||
+                          dw != g_last_dark_wake);
 
-    core_log(!state_changed, "Event[%s]: ac=%d lid=%s", trigger, ac, closed ? "closed" : "open");
+    core_log(!state_changed, "Event[%s]: ac=%d lid=%s mode=%s",
+             trigger, ac, closed ? "closed" : "open", dw ? "DarkWake" : "FullWake");
 
     if (!g_cfg.enabled) {
         cancel_ac_grace_timers();
-        cancel_timer(&g_display_settle_timer);
-        release_assertion("paused");
+        release_all_assertions("paused");
         g_last_ac = ac;
         g_last_lid_closed = closed;
+        g_last_dark_wake = dw;
         g_initialized = true;
         notify_state_observer();
         return;
@@ -578,32 +555,24 @@ static void evaluate_policy(const char *trigger) {
 
     if (ac) {
         cancel_ac_grace_timers();
-        ensure_assertion_held(trigger);
-
-        if (closed) {
-            if (lid_just_closed) {
-                schedule_display_settle_timer();
-            }
-        } else {
-            cancel_timer(&g_display_settle_timer);
-        }
+        ensure_assertions_held(trigger);
     } else if (!closed) {
         cancel_ac_grace_timers();
-        cancel_timer(&g_display_settle_timer);
-        release_assertion("battery-lid-open");
+        release_all_assertions("battery-lid-open");
     } else {
-        cancel_timer(&g_display_settle_timer);
+        /* Battery + Lid Closed: immediate native kernel sleep unless GaN debounce > 0 */
         if (g_assertion_id != kIOPMNullAssertionID) {
             if (g_cfg.ac_grace_sec > 0) {
                 schedule_ac_grace_timer();
             } else {
-                release_assertion("battery-lid-closed-immediate");
+                release_all_assertions("battery-lid-closed");
             }
         }
     }
 
     g_last_ac = ac;
     g_last_lid_closed = closed;
+    g_last_dark_wake = dw;
     g_initialized = true;
     notify_state_observer();
 }
@@ -625,8 +594,16 @@ static void on_root_domain_interest(void *refcon, io_service_t service,
 
     if (msg_type == kIOPMMessageClamshellStateChange) {
         evaluate_policy("clamshell");
+    } else if (msg_type == kIOMessageSystemWillPowerOn) {
+        /* Catch SMC USB-C_plug DarkWake at the earliest millisecond */
+        evaluate_policy("will-wake");
     } else if (msg_type == kIOMessageSystemHasPoweredOn) {
-        evaluate_policy("system-wake");
+        evaluate_policy("has-woken");
+#ifdef kIOMessageSystemCapabilityChange
+    } else if (msg_type == kIOMessageSystemCapabilityChange) {
+        /* Catch DarkWake <-> FullWake transitions (e.g. remote desktop connect) */
+        evaluate_policy("cap-change");
+#endif
     }
 }
 
@@ -671,9 +648,8 @@ static void on_signal_pipe_readable(CFFileDescriptorRef f, CFOptionFlags flags, 
 
 agrypnia_config_t agrypnia_default_config(void) {
     agrypnia_config_t c;
-    c.ac_grace_sec = 10;
-    c.display_settle_sec = 3;
-    c.sleep_internal_display = true;
+    c.ac_grace_sec = 0;       /* Instant native sleep on unplug; optional 5s/10s for multi-port GaN */
+    c.keep_network = true;    /* Keep DarkWake Wi-Fi/SSH/background services alive on AC plug */
     c.enabled = true;
     c.verbose = false;
     c.log_path = NULL;
@@ -731,8 +707,8 @@ bool agrypnia_engine_start(const agrypnia_config_t *cfg,
     }
 
     g_running = true;
-    core_log(false, "Engine online v%s (debounce=%ds display_settle=%ds)",
-             AGRYPNIA_VERSION, g_cfg.ac_grace_sec, g_cfg.display_settle_sec);
+    core_log(false, "Engine v%s online (net=%s pd=%ds)",
+             AGRYPNIA_VERSION, g_cfg.keep_network ? "on" : "off", g_cfg.ac_grace_sec);
 
     evaluate_policy("startup");
     return true;
@@ -745,8 +721,7 @@ void agrypnia_engine_stop(void) {
     g_running = false;
 
     cancel_ac_grace_timers();
-    cancel_timer(&g_display_settle_timer);
-    release_assertion("shutdown");
+    release_all_assertions("shutdown");
 
     if (g_ps_source) {
         CFRunLoopRemoveSource(CFRunLoopGetCurrent(), g_ps_source, kCFRunLoopDefaultMode);
@@ -781,19 +756,17 @@ void agrypnia_engine_set_enabled(bool enabled) {
 void agrypnia_engine_set_ac_grace(int seconds) {
     if (seconds < 0) seconds = 0;
     g_cfg.ac_grace_sec = seconds;
-    core_log(false, "USB-C PD debounce set to %ds", seconds);
+    core_log(false, "GaN PD debounce set to %ds", seconds);
     notify_state_observer();
 }
 
-void agrypnia_engine_set_display_policy(bool sleep_internal, int settle_seconds) {
-    if (settle_seconds < 0) settle_seconds = 0;
-    g_cfg.sleep_internal_display = sleep_internal;
-    g_cfg.display_settle_sec = settle_seconds;
-    if (!sleep_internal) {
-        cancel_timer(&g_display_settle_timer);
+void agrypnia_engine_set_keep_network(bool keep_network) {
+    if (g_cfg.keep_network == keep_network) return;
+    g_cfg.keep_network = keep_network;
+    if (g_assertion_id != kIOPMNullAssertionID) {
+        ensure_network_assertion_held("ui-net-toggle");
     }
-    core_log(false, "Internal display sleep: %s (%ds)",
-             sleep_internal ? "on" : "off", settle_seconds);
+    core_log(false, "DarkWake network keep-alive: %s", keep_network ? "on" : "off");
     notify_state_observer();
 }
 
@@ -817,7 +790,12 @@ agrypnia_check_result_t agrypnia_run_self_check(void) {
         IOPMAssertionRelease(aid);
     }
 
-    res.skylight_ok = load_skylight_symbol();
+    IOPMAssertionID nid = kIOPMNullAssertionID;
+    res.network_ret = create_network_assertion(&nid);
+    res.network_ok = (res.network_ret == kIOReturnSuccess);
+    if (res.network_ok) {
+        IOPMAssertionRelease(nid);
+    }
 
     if (open_iokit_services()) {
         bool sd = false;
@@ -836,17 +814,17 @@ int agrypnia_cli_status(void) {
     agrypnia_snapshot_t s;
     agrypnia_query_snapshot(&s);
 
-    printf("Agrypnia %s — live power & clamshell telemetry\n", AGRYPNIA_VERSION);
+    printf("Agrypnia %s — live power, clamshell & DarkWake telemetry\n", AGRYPNIA_VERSION);
     printf("  AC Attached (ExternalConnected): %s\n", s.ac_attached ? "Yes" : "No");
     printf("  AC Power Source (IOPS)         : %s\n", s.ac_iops ? "AC Power" : "Battery Power");
     printf("  Lid State (AppleClamshellState): %s\n", s.lid_closed ? "Closed" : "Open");
+    printf("  Wake Mode (System Capabilities): %s (0x%x)\n",
+           s.dark_wake ? "DarkWake (display off)" : "FullWake", s.sys_caps);
     printf("  AppleClamshellCausesSleep      : %s\n", s.causes_sleep ? "Yes" : "No");
     printf("  Global SleepDisabled           : %s%s\n",
            s.sleep_disabled ? "Yes" : "No",
            s.sleep_disabled ? "  <-- WARNING: legacy pmset disablesleep 1 is active!" : " (clean)");
     printf("  Kernel DesktopMode             : %s\n", s.desktop_mode ? "Yes" : "No");
-    printf("  Online Displays (CG)           : %u total (%u external)\n",
-           s.total_displays, s.external_displays);
     if (s.external_assertion) {
         printf("  Active AppliesOnLidClose       : pid=%d \"%s\"\n",
                s.external_pid, s.external_name);
@@ -876,9 +854,8 @@ int agrypnia_cli_check(void) {
 
     printf("  [OK]   powerd accepted PreventSystemSleep + AppliesOnLidClose=1 (id=%u)\n",
            r.test_assertion_id);
-    printf("  [%s]   SkyLight SLSDisplayManagerRequestDisplaysIdle %s\n",
-           r.skylight_ok ? "OK" : "WARN",
-           r.skylight_ok ? "resolved" : "unavailable (IODisplayWrangler fallback)");
+    printf("  [%s]   DarkWake NetworkClientActive assertion (ret=0x%x)\n",
+           r.network_ok ? "OK" : "WARN", r.network_ret);
     if (r.sleep_disabled_warn) {
         printf("  [WARN] Global SleepDisabled is Yes; run 'sudo pmset -a disablesleep 0'\n");
     } else {

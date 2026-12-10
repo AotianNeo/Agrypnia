@@ -4,7 +4,5 @@
 <dict>
     <key>com.apple.private.iokit.assertonlidclose</key>
     <true/>
-    <key>com.apple.private.SkyLight.displaycontrol</key>
-    <true/>
 </dict>
 </plist>
