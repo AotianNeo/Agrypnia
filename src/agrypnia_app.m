@@ -4,8 +4,8 @@
  * Unified single binary:
  *   - Default launch (.app): Runs pure-C11 Agrypnia core directly on the main
  *     CFRunLoop + adaptive Light/Dark AppKit popover panel & live status item.
- *   - CLI flags (--daemon / --status / --check): Pure headless C11 path without
- *     initializing NSApplication.
+ *   - CLI flags (--status / --check / --restore-display): Pure headless path
+ *     without initializing NSApplication.
  *
  * Copyright (c) 2026 AotianNeo. MIT License.
  */
@@ -1444,7 +1444,11 @@ int main(int argc, char **argv) {
         printf("  Restored %d built-in display(s) (id=0x%x) and signaled display wake.\n", n, last_id);
         return n > 0 ? 0 : 1;
     }
-    if (do_status) return agrypnia_cli_status();
+    if (do_status) {
+        int rc = agrypnia_cli_status();
+        agrypnia_vdisp_print_active_displays();
+        return rc;
+    }
     if (do_check) {
         int rc = agrypnia_cli_check();
         bool has_vd = false, has_dc = false;

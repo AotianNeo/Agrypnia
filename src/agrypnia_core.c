@@ -787,7 +787,7 @@ int agrypnia_cli_check(void) {
     } else if (r.powerd_ret == kIOReturnSuccess) {
         printf("  [OK]   SIP-enabled mode: standard PreventSystemSleep active (id=%u)\n",
                r.test_assertion_id);
-        printf("  [INFO] Closed-lid DesktopMode works in GUI app; disable SIP only for pre-login --daemon\n");
+        printf("  [INFO] Closed-lid DesktopMode is fully supported with SIP enabled\n");
     } else {
         fprintf(stderr, "  [FAIL] IOPMAssertionCreateWithProperties failed: 0x%x\n", r.powerd_ret);
         return 1;

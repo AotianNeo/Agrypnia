@@ -10,13 +10,13 @@
 
 /* Runtime-resolved CoreGraphics private classes (zero private header dependency) */
 @interface AgrypniaCGVirtualDisplayMode : NSObject
-- (instancetype)initWithWidth:(NSUInteger)width
-                       height:(NSUInteger)height
-                  refreshRate:(CGFloat)refreshRate;
+- (instancetype)initWithWidth:(unsigned int)width
+                       height:(unsigned int)height
+                  refreshRate:(double)refreshRate;
 @end
 
 @interface AgrypniaCGVirtualDisplaySettings : NSObject
-@property (nonatomic) NSUInteger hiDPI;
+@property (nonatomic) unsigned int hiDPI;
 @property (nonatomic, copy) NSArray *modes;
 @end
 
@@ -209,6 +209,56 @@ void agrypnia_vdisp_check_support(bool *out_has_vdisp, bool *out_has_disconnect)
     if (out_has_vdisp) *out_has_vdisp = has_vd;
     if (out_has_disconnect) *out_has_disconnect = has_dc;
 }
+
+void agrypnia_vdisp_print_active_displays(void) {
+    CGDirectDisplayID ds[16];
+    uint32_t cnt = 0;
+    if (CGGetOnlineDisplayList(16, ds, &cnt) != kCGErrorSuccess || cnt == 0) {
+        printf("  Active Display                 : none\n");
+        return;
+    }
+    CoreDisplay_DisplayCreateInfoDictionary_fn infoFn = resolve_coredisplay_info();
+    for (uint32_t i = 0; i < cnt; i++) {
+        CGDirectDisplayID d = ds[i];
+        bool is_builtin = CGDisplayIsBuiltin(d);
+        bool is_virt = false;
+        NSString *name = nil;
+        if (infoFn) {
+            NSDictionary *info = CFBridgingRelease(infoFn(d));
+            if ([info isKindOfClass:[NSDictionary class]]) {
+                is_virt = [info[@"kCGDisplayIsVirtualDevice"] boolValue];
+                NSDictionary *names = info[@"DisplayProductName"];
+                if ([names isKindOfClass:[NSDictionary class]]) {
+                    name = names[@"en_US"] ?: names[@"en"];
+                }
+            }
+        }
+        const char *kind = is_builtin ? "Built-in" : (is_virt ? "Virtual" : "External");
+        CGDisplayModeRef m = CGDisplayCopyDisplayMode(d);
+        if (m) {
+            size_t lw = CGDisplayModeGetWidth(m);
+            size_t lh = CGDisplayModeGetHeight(m);
+            size_t pw = CGDisplayModeGetPixelWidth(m);
+            size_t ph = CGDisplayModeGetPixelHeight(m);
+            double hz = CGDisplayModeGetRefreshRate(m);
+            bool hidpi = (pw > lw);
+            NSString *label = (name.length > 0)
+                ? [NSString stringWithFormat:@" \"%@\"", name]
+                : @"";
+            printf("  Active Display                 : 0x%x %s%s · %zux%zu%s (%zux%zu px) @ %.0f Hz\n",
+                   d, kind, label.UTF8String,
+                   lw, lh,
+                   hidpi ? " HiDPI" : "",
+                   pw, ph,
+                   hz);
+            CGDisplayModeRelease(m);
+        } else {
+            printf("  Active Display                 : 0x%x %s\n", d, kind);
+        }
+    }
+}
+
+static NSString *const kPrefHighRefreshPromoted = @"AgrypniaHighRefreshPromotedV1";
 
 @interface AgrypniaVirtualDisplayController ()
 @property (nonatomic, copy) AgrypniaVDispLogBlock logHandler;
@@ -406,40 +456,51 @@ static void on_cg_display_reconfig(CGDirectDisplayID display,
     }
 }
 
-- (void)ensureHighRefreshModeIfNeeded {
+- (void)promoteFromLegacy60HzIfNeeded {
+    if ([[NSUserDefaults standardUserDefaults] boolForKey:kPrefHighRefreshPromoted]) {
+        return;
+    }
     if (self.virtualDisplayID == kCGNullDirectDisplay ||
-        !CGDisplayIsOnline(self.virtualDisplayID)) {
+        !CGDisplayIsOnline(self.virtualDisplayID) ||
+        CGDisplayIsAsleep(self.virtualDisplayID)) {
         return;
     }
 
     CGDisplayModeRef cur = CGDisplayCopyDisplayMode(self.virtualDisplayID);
-    double curHz = 0.0;
-    size_t targetW = self.virtualW > 0 ? self.virtualW : 1728;
-    size_t targetH = self.virtualH > 0 ? self.virtualH : 1117;
-    if (cur) {
-        curHz = CGDisplayModeGetRefreshRate(cur);
-        size_t cw = CGDisplayModeGetWidth(cur);
-        size_t ch = CGDisplayModeGetHeight(cur);
-        if (cw >= 800 && ch >= 600) {
-            targetW = cw;
-            targetH = ch;
-        }
-        CGDisplayModeRelease(cur);
+    if (!cur) {
+        return;
+    }
+    double curHz = CGDisplayModeGetRefreshRate(cur);
+    size_t targetW = CGDisplayModeGetWidth(cur);
+    size_t targetH = CGDisplayModeGetHeight(cur);
+    CGDisplayModeRelease(cur);
+
+    if (targetW < 800 || targetH < 600) {
+        targetW = self.virtualW > 0 ? self.virtualW : 1728;
+        targetH = self.virtualH > 0 ? self.virtualH : 1117;
     }
 
+    /* Already running high refresh (e.g. fresh 120Hz or user-chosen 144Hz):
+     * record migration complete and never override user preferences. */
     if (curHz >= 90.0) {
         self.virtualHz = (uint32_t)(curHz + 0.5);
+        [[NSUserDefaults standardUserDefaults] setBool:YES forKey:kPrefHighRefreshPromoted];
         return;
     }
 
-    /* macOS may recall an older 60Hz preference for this displayID; promote to
-     * 120Hz HiDPI (or highest available >= 120Hz at the current logical size). */
+    /* One-time migration for users upgrading from v1.3.0/v1.3.1 whose
+     * WindowServer persistent store saved a 60Hz-only mode: promote to 120Hz
+     * HiDPI permanently so future launches keep high refresh automatically,
+     * while respecting any explicit 60Hz/120Hz/144Hz choice the user makes later. */
     NSDictionary *opts = @{
         (__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES
     };
     CFArrayRef modes = CGDisplayCopyAllDisplayModes(
         self.virtualDisplayID, (__bridge CFDictionaryRef)opts);
-    if (!modes) return;
+    if (!modes || CFArrayGetCount(modes) == 0) {
+        if (modes) CFRelease(modes);
+        return;
+    }
 
     CGDisplayModeRef best = NULL;
     double bestScore = -1.0;
@@ -467,9 +528,13 @@ static void on_cg_display_reconfig(CGDirectDisplayID display,
         CGDisplayConfigRef cfg = NULL;
         if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess && cfg) {
             if (CGConfigureDisplayWithDisplayMode(cfg, self.virtualDisplayID, best, NULL) == kCGErrorSuccess &&
-                CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession) == kCGErrorSuccess) {
+                CGCompleteDisplayConfiguration(cfg, kCGConfigurePermanently) == kCGErrorSuccess) {
                 double newHz = CGDisplayModeGetRefreshRate(best);
                 self.virtualHz = (uint32_t)(newHz + 0.5);
+                [[NSUserDefaults standardUserDefaults] setBool:YES forKey:kPrefHighRefreshPromoted];
+                [self emitLog:[NSString stringWithFormat:@"Upgraded virtual display 0x%x to %uHz HiDPI",
+                               self.virtualDisplayID, self.virtualHz]];
+                [self emitChange];
             } else {
                 CGCancelDisplayConfiguration(cfg);
             }
@@ -498,7 +563,7 @@ static void on_cg_display_reconfig(CGDirectDisplayID display,
         return;
     }
 
-    [self ensureHighRefreshModeIfNeeded];
+    [self promoteFromLegacy60HzIfNeeded];
     [self refreshDisplayTopology];
     if (self.hasPhysicalExternal) {
         [self teardownImmediate:@"external-display-detected"];
@@ -656,6 +721,16 @@ static void on_cg_display_reconfig(CGDirectDisplayID display,
     [self emitChange];
 
     [self waitForVirtualOnlineAndDisconnect:gen attempt:0];
+
+    /* Backup post-sync check after WindowServer completes kCGSDisplayDidReconfigure2 */
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(450 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.generation != gen || !strongSelf.virtualDisplay) return;
+        [strongSelf promoteFromLegacy60HzIfNeeded];
+        [strongSelf refreshDisplayTopology];
+        [strongSelf emitChange];
+    });
 }
 
 - (void)finishSmoothTeardown:(uint64_t)gen attempt:(int)attempt {
@@ -756,6 +831,8 @@ static void on_cg_display_reconfig(CGDirectDisplayID display,
             [self teardownImmediate:@"physical-monitor-attached"];
             return;
         }
+
+        [self promoteFromLegacy60HzIfNeeded];
 
         /* WindowServer can try to reconnect the built-in display after wake;
          * re-disconnect it if the lid is still closed on AC in FullWake. */

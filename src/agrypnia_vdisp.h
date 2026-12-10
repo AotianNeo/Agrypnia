@@ -59,5 +59,6 @@ typedef void (^AgrypniaVDispChangeBlock)(agrypnia_vdisp_status_t status);
 
 void agrypnia_vdisp_check_support(bool *out_has_vdisp, bool *out_has_disconnect);
 int agrypnia_vdisp_force_restore_builtin(uint32_t *out_last_display_id);
+void agrypnia_vdisp_print_active_displays(void);
 
 #endif /* AGRYPNIA_VDISP_H */
