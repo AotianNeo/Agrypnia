@@ -1,10 +1,12 @@
+# frozen_string_literal: true
+
 cask "agrypnia" do
   version "1.0.0"
   sha256 "c21d77225451b670fe73e54fbcbd7e318b66eaf44635daa0c69cb7402fc05121"
 
   url "https://github.com/AotianNeo/Agrypnia/releases/download/v#{version}/Agrypnia-#{version}.zip"
   name "Agrypnia"
-  desc "Sovereign closed-lid vigil engine for macOS using native powerd AppliesOnLidClose assertions"
+  desc "Sovereign closed-lid vigil engine via native powerd assertions"
   homepage "https://github.com/AotianNeo/Agrypnia"
 
   depends_on macos: ">= :ventura"
