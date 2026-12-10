@@ -23,14 +23,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-static NSString *const kPrefEnabled        = @"AgrypniaEnabled";
-static NSString *const kPrefAcGrace        = @"AgrypniaAcGraceSec";
-static NSString *const kPrefKeepNetwork    = @"AgrypniaKeepNetwork";
-static NSString *const kPrefVirtualDisplay = @"AgrypniaVirtualDisplay";
-static NSString *const kLoginAgentLabel    = @"com.aotianneo.agrypnia.app";
+static NSString *const kPrefEnabled     = @"AgrypniaEnabled";
+static NSString *const kLoginAgentLabel = @"com.aotianneo.agrypnia.app";
 
 static const CGFloat kPanelW = 364.0;
-static const CGFloat kPanelH = 578.0;
+static const CGFloat kPanelH = 502.0;
 
 /* -------------------------------------------------------------------------- */
 /* Adaptive Light / Dark Theme Palette                                        */
@@ -57,14 +54,9 @@ static NSColor *color_phase_accent(agrypnia_phase_t p, bool dark) {
                 : [NSColor colorWithSRGBRed:0.03 green:0.58 blue:0.41 alpha:1.0];
         case AGRYPNIA_PHASE_VIGIL_CLOSED:
         case AGRYPNIA_PHASE_VIGIL_DARKWAKE:
-        case AGRYPNIA_PHASE_EXTERNAL_DAEMON:
             return dark
                 ? [NSColor colorWithSRGBRed:0.26 green:0.78 blue:0.98 alpha:1.0]
                 : [NSColor colorWithSRGBRed:0.01 green:0.48 blue:0.78 alpha:1.0];
-        case AGRYPNIA_PHASE_PD_DEBOUNCE:
-            return dark
-                ? [NSColor colorWithSRGBRed:0.98 green:0.72 blue:0.24 alpha:1.0]
-                : [NSColor colorWithSRGBRed:0.82 green:0.47 blue:0.02 alpha:1.0];
         case AGRYPNIA_PHASE_ENTITLEMENT_ERROR:
             return dark
                 ? [NSColor colorWithSRGBRed:0.98 green:0.38 blue:0.40 alpha:1.0]
@@ -78,13 +70,11 @@ static NSColor *color_phase_accent(agrypnia_phase_t p, bool dark) {
     }
 }
 
-static NSString *phase_title(agrypnia_phase_t p, int grace_rem) {
+static NSString *phase_title(agrypnia_phase_t p) {
     switch (p) {
         case AGRYPNIA_PHASE_VIGIL_ARMED:       return @"VIGIL ARMED";
         case AGRYPNIA_PHASE_VIGIL_CLOSED:      return @"CLOSED · LUCID";
         case AGRYPNIA_PHASE_VIGIL_DARKWAKE:    return @"PROMOTING WAKE";
-        case AGRYPNIA_PHASE_EXTERNAL_DAEMON:   return @"DAEMON VIGIL";
-        case AGRYPNIA_PHASE_PD_DEBOUNCE:       return [NSString stringWithFormat:@"PD DEBOUNCE · %ds", grace_rem];
         case AGRYPNIA_PHASE_STANDBY_BATTERY:   return @"BATTERY STANDBY";
         case AGRYPNIA_PHASE_ENTITLEMENT_ERROR: return @"ENTITLEMENT DENIED";
         case AGRYPNIA_PHASE_PAUSED:
@@ -105,9 +95,7 @@ static NSImage *make_menubar_icon(agrypnia_phase_t phase) {
 
         bool active = (phase == AGRYPNIA_PHASE_VIGIL_ARMED ||
                        phase == AGRYPNIA_PHASE_VIGIL_CLOSED ||
-                       phase == AGRYPNIA_PHASE_VIGIL_DARKWAKE ||
-                       phase == AGRYPNIA_PHASE_EXTERNAL_DAEMON ||
-                       phase == AGRYPNIA_PHASE_PD_DEBOUNCE);
+                       phase == AGRYPNIA_PHASE_VIGIL_DARKWAKE);
 
         CGFloat alpha = (phase == AGRYPNIA_PHASE_PAUSED) ? 0.42 : 1.0;
         [[NSColor colorWithWhite:0.0 alpha:alpha] setStroke];
@@ -218,7 +206,6 @@ static NSImage *make_menubar_icon(agrypnia_phase_t phase) {
 @interface AgrypniaHeroCard : NSView
 @property (nonatomic) agrypnia_snapshot_t snap;
 @property (nonatomic) agrypnia_vdisp_status_t vdispStatus;
-@property (nonatomic) int acGraceTotal;
 @end
 
 @implementation AgrypniaHeroCard
@@ -292,13 +279,8 @@ static NSImage *make_menubar_icon(agrypnia_phase_t phase) {
     CGFloat sweepFrac = 0.0;
     if (self.snap.phase == AGRYPNIA_PHASE_VIGIL_ARMED ||
         self.snap.phase == AGRYPNIA_PHASE_VIGIL_CLOSED ||
-        self.snap.phase == AGRYPNIA_PHASE_VIGIL_DARKWAKE ||
-        self.snap.phase == AGRYPNIA_PHASE_EXTERNAL_DAEMON) {
+        self.snap.phase == AGRYPNIA_PHASE_VIGIL_DARKWAKE) {
         sweepFrac = 1.0;
-    } else if (self.snap.phase == AGRYPNIA_PHASE_PD_DEBOUNCE && self.acGraceTotal > 0) {
-        sweepFrac = (CGFloat)self.snap.grace_remaining_sec / (CGFloat)self.acGraceTotal;
-        if (sweepFrac < 0.05) sweepFrac = 0.05;
-        if (sweepFrac > 1.0) sweepFrac = 1.0;
     } else if (self.snap.phase == AGRYPNIA_PHASE_ENTITLEMENT_ERROR) {
         sweepFrac = 0.25;
     }
@@ -346,7 +328,7 @@ static NSImage *make_menubar_icon(agrypnia_phase_t phase) {
     NSColor *titleCol = dark
         ? [NSColor colorWithSRGBRed:0.96 green:0.98 blue:1.0 alpha:1.0]
         : [NSColor colorWithSRGBRed:0.08 green:0.11 blue:0.18 alpha:1.0];
-    NSString *title = phase_title(self.snap.phase, self.snap.grace_remaining_sec);
+    NSString *title = phase_title(self.snap.phase);
     NSDictionary *titleAttr = @{
         NSFontAttributeName: [NSFont systemFontOfSize:14.5 weight:NSFontWeightBold],
         NSForegroundColorAttributeName: titleCol,
@@ -364,8 +346,6 @@ static NSImage *make_menubar_icon(agrypnia_phase_t phase) {
                 ? [NSString stringWithFormat:@"powerd #%u · NetAcc #%u", self.snap.assertion_id, self.snap.network_assertion_id]
                 : [NSString stringWithFormat:@"powerd #%u · AppliesOnLidClose", self.snap.assertion_id];
         }
-    } else if (self.snap.external_assertion) {
-        midLine = [NSString stringWithFormat:@"Daemon pid=%d · AppliesOnLidClose", self.snap.external_pid];
     } else if (self.snap.phase == AGRYPNIA_PHASE_ENTITLEMENT_ERROR) {
         midLine = @"Denied (0xe00002c1) · Check SIP & AMFI";
     } else if (self.snap.phase == AGRYPNIA_PHASE_PAUSED) {
@@ -588,13 +568,8 @@ static bool set_launch_at_login(bool enable) {
 @property (nonatomic, strong) AgrypniaMetricTile *tileSleep;
 @property (nonatomic, strong) AgrypniaMetricTile *tileWake;
 @property (nonatomic, strong) NSView *div1;
-@property (nonatomic, strong) NSView *div2;
-@property (nonatomic, strong) NSView *div3;
-@property (nonatomic, strong) NSSwitch *vdispSwitch;
-@property (nonatomic, strong) NSButton *hotkeyBtn;
-@property (nonatomic, strong) NSSwitch *networkSwitch;
-@property (nonatomic, strong) NSSegmentedControl *graceSeg;
 @property (nonatomic, strong) NSSwitch *loginSwitch;
+@property (nonatomic, strong) NSButton *hotkeyBtn;
 @property (nonatomic, strong) NSTextField *eventConsole;
 @property (nonatomic, strong) NSButton *checkBtn;
 @property (nonatomic, strong) NSMutableArray<NSString *> *logRing;
@@ -607,9 +582,6 @@ static bool set_launch_at_login(bool enable) {
 @property (nonatomic, strong) dispatch_source_t sigIntSource;
 @property (nonatomic) agrypnia_snapshot_t lastSnapshot;
 @property (nonatomic) bool hasLastSnapshot;
-@property (nonatomic) int acGraceSec;
-@property (nonatomic) bool keepNetwork;
-@property (nonatomic) bool virtualDisplayEnabled;
 @property (nonatomic) bool showPanelOnLaunch;
 @property (nonatomic, copy) NSString *previewOutputPath;
 @property (nonatomic, copy) NSString *previewAppearance;
@@ -647,7 +619,9 @@ static void on_core_state_trampoline(const agrypnia_snapshot_t *snap, void *ctx)
 
 static void on_core_log_trampoline(const char *ts, const char *msg, void *ctx) {
     AgrypniaAppDelegate *del = (__bridge AgrypniaAppDelegate *)ctx;
-    NSString *line = [NSString stringWithFormat:@"%s  %s", ts, msg];
+    NSString *tsStr = ts ? [NSString stringWithUTF8String:ts] : @"--:--:--";
+    NSString *msgStr = msg ? [NSString stringWithUTF8String:msg] : @"";
+    NSString *line = [NSString stringWithFormat:@"%@  %@", tsStr, msgStr];
     dispatch_async(dispatch_get_main_queue(), ^{
         [del appendEventLine:line];
     });
@@ -666,20 +640,8 @@ static void on_core_log_trampoline(const char *ts, const char *msg, void *ctx) {
 - (void)loadPreferences {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     [ud registerDefaults:@{
-        kPrefEnabled: @YES,
-        kPrefAcGrace: @0,
-        kPrefKeepNetwork: @YES,
-        kPrefVirtualDisplay: @YES
+        kPrefEnabled: @YES
     }];
-    self.acGraceSec = (int)[ud integerForKey:kPrefAcGrace];
-    self.keepNetwork = [ud boolForKey:kPrefKeepNetwork];
-    self.virtualDisplayEnabled = [ud boolForKey:kPrefVirtualDisplay];
-}
-
-- (NSInteger)graceSegmentForSeconds:(int)sec {
-    if (sec <= 0) return 0;
-    if (sec <= 5) return 1;
-    return 2;
 }
 
 - (NSTextField *)makeLabel:(NSString *)text size:(CGFloat)sz weight:(NSFontWeight)w color:(NSColor *)col {
@@ -702,8 +664,6 @@ static void on_core_log_trampoline(const char *ts, const char *msg, void *ctx) {
         ? [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.08]
         : [NSColor colorWithSRGBRed:0.0 green:0.0 blue:0.0 alpha:0.08];
     self.div1.layer.backgroundColor = divCol.CGColor;
-    self.div2.layer.backgroundColor = divCol.CGColor;
-    self.div3.layer.backgroundColor = divCol.CGColor;
 
     self.verBadge.textColor = dark
         ? [NSColor colorWithSRGBRed:0.46 green:0.84 blue:0.98 alpha:0.95]
@@ -798,7 +758,7 @@ static void on_core_log_trampoline(const char *ts, const char *msg, void *ctx) {
     self.brandLabel.frame = NSMakeRect(pad + 34.0, headerY + 7.0, 108.0, 18.0);
     [vev addSubview:self.brandLabel];
 
-    self.verBadge = [self makeLabel:@"v1.2.0" size:9.2 weight:NSFontWeightMedium color:[NSColor controlAccentColor]];
+    self.verBadge = [self makeLabel:@"v1.3.0" size:9.2 weight:NSFontWeightMedium color:[NSColor controlAccentColor]];
     self.verBadge.font = [NSFont monospacedSystemFontOfSize:9.2 weight:NSFontWeightMedium];
     self.verBadge.alignment = NSTextAlignmentCenter;
     self.verBadge.wantsLayer = YES;
@@ -815,7 +775,6 @@ static void on_core_log_trampoline(const char *ts, const char *msg, void *ctx) {
     /* 2. Hero Vigil Telemetry Card */
     CGFloat heroY = headerY - 94.0;
     self.heroCard = [[AgrypniaHeroCard alloc] initWithFrame:NSMakeRect(pad, heroY, innerW, 84.0)];
-    self.heroCard.acGraceTotal = self.acGraceSec;
     [vev addSubview:self.heroCard];
 
     /* 3. 2x2 Hardware Telemetry Grid */
@@ -841,19 +800,35 @@ static void on_core_log_trampoline(const char *ts, const char *msg, void *ctx) {
     self.tileWake.label = @"DISPLAY / WAKE";
     [vev addSubview:self.tileWake];
 
-    /* 4. Policy Controls Card (4 compact rows) */
-    CGFloat ctrlH = 152.0;
+    /* 4. Minimal Controls Card (2 rows: Launch at Login + Emergency Display Restore) */
+    CGFloat ctrlH = 76.0;
     CGFloat ctrlY = row2Y - ctrlH - 12.0;
     AgrypniaCardBox *ctrlBox = [[AgrypniaCardBox alloc] initWithFrame:NSMakeRect(pad, ctrlY, innerW, ctrlH)];
     ctrlBox.radius = 12.0;
     [vev addSubview:ctrlBox];
 
-    /* Row 1: Closed-Lid Virtual Display (Remote Desktop safe) + Emergency Hotkey Badge */
-    NSTextField *r0Lbl = [self makeLabel:@"Closed-Lid Virtual Display" size:11.5 weight:NSFontWeightMedium color:[NSColor labelColor]];
-    r0Lbl.frame = NSMakeRect(12.0, ctrlH - 29.0, 178.0, 16.0);
-    [ctrlBox addSubview:r0Lbl];
+    /* Row 1: Launch at Login */
+    NSTextField *r1Lbl = [self makeLabel:@"Launch at Login" size:11.5 weight:NSFontWeightMedium color:[NSColor labelColor]];
+    r1Lbl.frame = NSMakeRect(12.0, ctrlH - 29.0, 160.0, 16.0);
+    [ctrlBox addSubview:r1Lbl];
 
-    self.hotkeyBtn = [[NSButton alloc] initWithFrame:NSMakeRect(innerW - 108.0, ctrlH - 29.0, 52.0, 18.0)];
+    self.loginSwitch = [[NSSwitch alloc] initWithFrame:NSMakeRect(innerW - 48.0, ctrlH - 31.0, 38.0, 22.0)];
+    self.loginSwitch.controlSize = NSControlSizeMini;
+    self.loginSwitch.state = is_launch_at_login_enabled() ? NSControlStateValueOn : NSControlStateValueOff;
+    self.loginSwitch.target = self;
+    self.loginSwitch.action = @selector(onLoginSwitchChanged:);
+    [ctrlBox addSubview:self.loginSwitch];
+
+    self.div1 = [[NSView alloc] initWithFrame:NSMakeRect(12.0, ctrlH - 38.0, innerW - 24.0, 0.75)];
+    self.div1.wantsLayer = YES;
+    [ctrlBox addSubview:self.div1];
+
+    /* Row 2: Emergency Restore Built-in Display (Ctrl+Opt+Cmd+R) */
+    NSTextField *r2Lbl = [self makeLabel:@"Restore Built-in Display" size:11.5 weight:NSFontWeightMedium color:[NSColor labelColor]];
+    r2Lbl.frame = NSMakeRect(12.0, 11.0, 190.0, 16.0);
+    [ctrlBox addSubview:r2Lbl];
+
+    self.hotkeyBtn = [[NSButton alloc] initWithFrame:NSMakeRect(innerW - 64.0, 10.0, 52.0, 18.0)];
     self.hotkeyBtn.bordered = NO;
     self.hotkeyBtn.wantsLayer = YES;
     self.hotkeyBtn.layer.cornerRadius = 5.0;
@@ -862,64 +837,6 @@ static void on_core_log_trampoline(const char *ts, const char *msg, void *ctx) {
     self.hotkeyBtn.target = self;
     self.hotkeyBtn.action = @selector(onEmergencyRestoreDisplay:);
     [ctrlBox addSubview:self.hotkeyBtn];
-
-    self.vdispSwitch = [[NSSwitch alloc] initWithFrame:NSMakeRect(innerW - 48.0, ctrlH - 31.0, 38.0, 22.0)];
-    self.vdispSwitch.controlSize = NSControlSizeMini;
-    self.vdispSwitch.state = self.virtualDisplayEnabled ? NSControlStateValueOn : NSControlStateValueOff;
-    self.vdispSwitch.target = self;
-    self.vdispSwitch.action = @selector(onVirtualDisplaySwitchChanged:);
-    [ctrlBox addSubview:self.vdispSwitch];
-
-    self.div1 = [[NSView alloc] initWithFrame:NSMakeRect(12.0, ctrlH - 38.0, innerW - 24.0, 0.75)];
-    self.div1.wantsLayer = YES;
-    [ctrlBox addSubview:self.div1];
-
-    /* Row 2: AC Wake Network Keep-Alive */
-    NSTextField *r1Lbl = [self makeLabel:@"AC Wake Network" size:11.5 weight:NSFontWeightMedium color:[NSColor labelColor]];
-    r1Lbl.frame = NSMakeRect(12.0, ctrlH - 67.0, 160.0, 16.0);
-    [ctrlBox addSubview:r1Lbl];
-
-    self.networkSwitch = [[NSSwitch alloc] initWithFrame:NSMakeRect(innerW - 48.0, ctrlH - 69.0, 38.0, 22.0)];
-    self.networkSwitch.controlSize = NSControlSizeMini;
-    self.networkSwitch.state = self.keepNetwork ? NSControlStateValueOn : NSControlStateValueOff;
-    self.networkSwitch.target = self;
-    self.networkSwitch.action = @selector(onNetworkSwitchChanged:);
-    [ctrlBox addSubview:self.networkSwitch];
-
-    self.div2 = [[NSView alloc] initWithFrame:NSMakeRect(12.0, ctrlH - 76.0, innerW - 24.0, 0.75)];
-    self.div2.wantsLayer = YES;
-    [ctrlBox addSubview:self.div2];
-
-    /* Row 3: Optional Multi-Port GaN PD Debounce */
-    NSTextField *r2Lbl = [self makeLabel:@"GaN PD Debounce" size:11.5 weight:NSFontWeightMedium color:[NSColor labelColor]];
-    r2Lbl.frame = NSMakeRect(12.0, ctrlH - 105.0, 140.0, 16.0);
-    [ctrlBox addSubview:r2Lbl];
-
-    self.graceSeg = [NSSegmentedControl segmentedControlWithLabels:@[@"Off", @"5s", @"10s"]
-                                                      trackingMode:NSSegmentSwitchTrackingSelectOne
-                                                            target:self
-                                                            action:@selector(onGraceChanged:)];
-    self.graceSeg.controlSize = NSControlSizeSmall;
-    self.graceSeg.segmentStyle = NSSegmentStyleRounded;
-    self.graceSeg.frame = NSMakeRect(innerW - 126.0, ctrlH - 107.0, 114.0, 22.0);
-    self.graceSeg.selectedSegment = [self graceSegmentForSeconds:self.acGraceSec];
-    [ctrlBox addSubview:self.graceSeg];
-
-    self.div3 = [[NSView alloc] initWithFrame:NSMakeRect(12.0, ctrlH - 114.0, innerW - 24.0, 0.75)];
-    self.div3.wantsLayer = YES;
-    [ctrlBox addSubview:self.div3];
-
-    /* Row 4: Launch at Login */
-    NSTextField *r3Lbl = [self makeLabel:@"Launch at Login" size:11.5 weight:NSFontWeightMedium color:[NSColor labelColor]];
-    r3Lbl.frame = NSMakeRect(12.0, 11.0, 150.0, 16.0);
-    [ctrlBox addSubview:r3Lbl];
-
-    self.loginSwitch = [[NSSwitch alloc] initWithFrame:NSMakeRect(innerW - 48.0, 8.0, 38.0, 22.0)];
-    self.loginSwitch.controlSize = NSControlSizeMini;
-    self.loginSwitch.state = is_launch_at_login_enabled() ? NSControlStateValueOn : NSControlStateValueOff;
-    self.loginSwitch.target = self;
-    self.loginSwitch.action = @selector(onLoginSwitchChanged:);
-    [ctrlBox addSubview:self.loginSwitch];
 
     /* 5. Live Kernel Event Console */
     CGFloat logH = 72.0;
@@ -1064,35 +981,6 @@ static void on_core_log_trampoline(const char *ts, const char *msg, void *ctx) {
     agrypnia_engine_set_enabled(en);
 }
 
-- (void)onVirtualDisplaySwitchChanged:(NSSwitch *)sw {
-    self.virtualDisplayEnabled = (sw.state == NSControlStateValueOn);
-    [[NSUserDefaults standardUserDefaults] setBool:self.virtualDisplayEnabled forKey:kPrefVirtualDisplay];
-    self.vdispController.enabled = self.virtualDisplayEnabled;
-    if (self.hasLastSnapshot) {
-        [self.vdispController updateForSnapshot:self.lastSnapshot];
-    }
-    [self appendTimestampedEvent:(self.virtualDisplayEnabled
-        ? @"Closed-lid virtual display enabled"
-        : @"Closed-lid virtual display disabled")];
-    [self refreshTelemetryViews];
-}
-
-- (void)onNetworkSwitchChanged:(NSSwitch *)sw {
-    self.keepNetwork = (sw.state == NSControlStateValueOn);
-    [[NSUserDefaults standardUserDefaults] setBool:self.keepNetwork forKey:kPrefKeepNetwork];
-    agrypnia_engine_set_keep_network(self.keepNetwork);
-}
-
-- (void)onGraceChanged:(NSSegmentedControl *)seg {
-    const int vals[3] = {0, 5, 10};
-    NSInteger idx = seg.selectedSegment;
-    if (idx < 0 || idx > 2) idx = 0;
-    self.acGraceSec = vals[idx];
-    self.heroCard.acGraceTotal = self.acGraceSec;
-    [[NSUserDefaults standardUserDefaults] setInteger:self.acGraceSec forKey:kPrefAcGrace];
-    agrypnia_engine_set_ac_grace(self.acGraceSec);
-}
-
 - (void)onLoginSwitchChanged:(NSSwitch *)sw {
     bool on = (sw.state == NSControlStateValueOn);
     bool ok = set_launch_at_login(on);
@@ -1213,12 +1101,7 @@ static void on_core_log_trampoline(const char *ts, const char *msg, void *ctx) {
 
     NSStatusBarButton *btn = self.statusItem.button;
     btn.image = make_menubar_icon(s.phase);
-    if (s.phase == AGRYPNIA_PHASE_PD_DEBOUNCE && s.grace_remaining_sec > 0) {
-        btn.title = [NSString stringWithFormat:@" %ds", s.grace_remaining_sec];
-        btn.font = [NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightMedium];
-    } else {
-        btn.title = @"";
-    }
+    btn.title = @"";
 
     self.emblemView.phase = s.phase;
     [self.emblemView setNeedsDisplay:YES];
@@ -1228,13 +1111,12 @@ static void on_core_log_trampoline(const char *ts, const char *msg, void *ctx) {
 
     self.heroCard.snap = s;
     self.heroCard.vdispStatus = vs;
-    self.heroCard.acGraceTotal = self.acGraceSec;
     [self.heroCard setNeedsDisplay:YES];
 
     /* Tile 1: Power */
     self.tilePower.value = s.ac_attached ? @"AC Attached" : @"On Battery";
     self.tilePower.caption = s.ac_attached ? @"ExternalConnected=Yes" : @"ExternalConnected=No";
-    self.tilePower.dotPhase = s.ac_attached ? AGRYPNIA_PHASE_VIGIL_ARMED : AGRYPNIA_PHASE_PD_DEBOUNCE;
+    self.tilePower.dotPhase = s.ac_attached ? AGRYPNIA_PHASE_VIGIL_ARMED : AGRYPNIA_PHASE_STANDBY_BATTERY;
     [self.tilePower setNeedsDisplay:YES];
 
     /* Tile 2: Clamshell */
@@ -1389,7 +1271,7 @@ static void on_core_log_trampoline(const char *ts, const char *msg, void *ctx) {
             (void)status;
             [weakSelf refreshTelemetryViews];
         }];
-    self.vdispController.enabled = self.virtualDisplayEnabled;
+    self.vdispController.enabled = true;
 
     if (self.previewOutputPath.length == 0) {
         [self registerEmergencyHotKey];
@@ -1426,8 +1308,6 @@ static void on_core_log_trampoline(const char *ts, const char *msg, void *ctx) {
 
     agrypnia_config_t cfg = agrypnia_default_config();
     cfg.enabled = [[NSUserDefaults standardUserDefaults] boolForKey:kPrefEnabled];
-    cfg.ac_grace_sec = self.acGraceSec;
-    cfg.keep_network = self.keepNetwork;
 
     agrypnia_engine_start(&cfg, on_core_state_trampoline, on_core_log_trampoline, (__bridge void *)self);
 
@@ -1485,39 +1365,31 @@ static void on_core_log_trampoline(const char *ts, const char *msg, void *ctx) {
 
 static void print_usage(const char *prog) {
     fprintf(stderr,
-            "Agrypnia %s — Sovereign Closed-Lid & DarkWake Vigil for macOS\n"
+            "Agrypnia %s — Sovereign Closed-Lid Vigil App for macOS\n"
             "\n"
             "Usage:\n"
-            "  %s [gui options]          Launch AppKit menu-bar control surface\n"
-            "  %s --daemon [options]     Run headless pure-C daemon (LaunchDaemon)\n"
-            "  %s --status               Print live power, lid, DarkWake & assertion telemetry\n"
-            "  %s --check                Run powerd entitlement & DarkWake network self-check\n"
+            "  %s [options]              Launch adaptive AppKit menu-bar control surface\n"
+            "  %s --status               Print live power, lid & assertion telemetry\n"
+            "  %s --check                Run powerd entitlement & virtual display self-check\n"
             "  %s --restore-display      Emergency restore of built-in display & backlight wake\n"
             "\n"
             "Options:\n"
-            "  --daemon                      Headless daemon mode (no AppKit initialization)\n"
-            "  --show                        Open popover panel immediately on GUI launch\n"
+            "  --show                        Open frosted HUD panel immediately on launch\n"
             "  --restore-display             Force re-enable built-in display (SSH/terminal recovery)\n"
-            "  --ac-grace <sec>              Optional GaN PD debounce on AC drop while closed (default: 0)\n"
-            "  --no-network                  Do not hold NetworkClientActive during DarkWake\n"
-            "  --log <path>                  Append headless daemon logs to file\n"
-            "  --verbose                     Verbose event logging\n"
             "  --render-preview <png>        Render 2x Retina preview of live AppKit HUD and exit\n"
             "  --preview-appearance <l|d>    Force light or dark appearance for --render-preview\n"
             "  --version                     Print version\n"
             "  -h, --help                    Show this help\n",
-            AGRYPNIA_VERSION, prog, prog, prog, prog, prog);
+            AGRYPNIA_VERSION, prog, prog, prog, prog);
 }
 
 int main(int argc, char **argv) {
-    bool daemon_mode = false;
     bool do_status = false;
     bool do_check = false;
     bool do_restore = false;
     bool show_panel = false;
     const char *preview_path = NULL;
     const char *preview_app = NULL;
-    agrypnia_config_t cfg = agrypnia_default_config();
 
     int clean_argc = 0;
     char **clean_argv = calloc((size_t)argc + 1, sizeof(char *));
@@ -1530,12 +1402,7 @@ int main(int argc, char **argv) {
     }
 
     static const struct option long_opts[] = {
-        {"daemon",             no_argument,       NULL, 'D'},
         {"show",               no_argument,       NULL, 'S'},
-        {"ac-grace",           required_argument, NULL, 'g'},
-        {"no-network",         no_argument,       NULL, 'n'},
-        {"log",                required_argument, NULL, 'l'},
-        {"verbose",            no_argument,       NULL, 'v'},
         {"status",             no_argument,       NULL, 's'},
         {"check",              no_argument,       NULL, 'c'},
         {"restore-display",    no_argument,       NULL, 'R'},
@@ -1549,15 +1416,7 @@ int main(int argc, char **argv) {
     int opt;
     while ((opt = getopt_long(clean_argc, clean_argv, "h", long_opts, NULL)) != -1) {
         switch (opt) {
-            case 'D': daemon_mode = true; break;
             case 'S': show_panel = true; break;
-            case 'g':
-                cfg.ac_grace_sec = atoi(optarg);
-                if (cfg.ac_grace_sec < 0) cfg.ac_grace_sec = 0;
-                break;
-            case 'n': cfg.keep_network = false; break;
-            case 'l': cfg.log_path = optarg; break;
-            case 'v': cfg.verbose = true; break;
             case 's': do_status = true; break;
             case 'c': do_check = true; break;
             case 'R': do_restore = true; break;
@@ -1594,7 +1453,6 @@ int main(int argc, char **argv) {
                       : "virtual framebuffer only");
         return rc;
     }
-    if (daemon_mode) return agrypnia_cli_daemon(&cfg);
 
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];

@@ -1,12 +1,12 @@
 # frozen_string_literal: true
 
 cask "agrypnia" do
-  version "1.2.0"
-  sha256 "8b15c1baea9d9465fd94d5ec71fd9b4729891732cd05d97340d4eac81c00cd8b"
+  version "1.3.0"
+  sha256 "20556cf2b530b7c9b5fa9cbb4e1d66823e9c0fc2e09a285786bdd2f417ce45d5"
 
   url "https://github.com/AotianNeo/Agrypnia/releases/download/v#{version}/Agrypnia-#{version}.zip"
   name "Agrypnia"
-  desc "Sovereign closed-lid, DarkWake & virtual-display vigil engine"
+  desc "Sovereign closed-lid vigil & on-demand virtual display app"
   homepage "https://github.com/AotianNeo/Agrypnia"
 
   depends_on macos: :ventura
@@ -27,14 +27,13 @@ cask "agrypnia" do
   ]
 
   caveats <<~EOS
-    Agrypnia uses Apple's private `AppliesOnLidClose` powerd assertion entitlement
-    (`com.apple.private.iokit.assertonlidclose`). It requires:
-      1. SIP disabled (`csrutil status` -> disabled)
-      2. Custom entitlement acceptance (e.g. `amfi_get_out_of_my_way=1` in boot-args)
+    Agrypnia works out of the box in GUI mode via closed-lid DesktopMode, and
+    automatically enables native `AppliesOnLidClose` when SIP is disabled with
+    `amfi_get_out_of_my_way=1`.
 
     Emergency built-in display restore hotkey: Ctrl+Opt+Cmd+R (or `agrypnia --restore-display`)
 
-    Verify handshake after install:
+    Verify status after install:
       agrypnia --check
   EOS
 end

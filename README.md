@@ -5,8 +5,8 @@
 <h1 align="center">Agrypnia</h1>
 
 <p align="center">
-  <strong>Sovereign Closed-Lid, DarkWake &amp; Remote-Safe Vigil Engine for macOS</strong><br />
-  Pure-C11 kernel-event core &middot; Native adaptive Light/Dark AppKit HUD &middot; On-demand closed-lid virtual display &middot; Zero <code>pmset disablesleep</code> hacks
+  <strong>Sovereign Closed-Lid &amp; Remote-Safe Vigil App for macOS</strong><br />
+  100% app-managed &middot; Pure-C11 kernel-event core &middot; Adaptive Light/Dark AppKit HUD &middot; On-demand closed-lid virtual display &middot; Zero detached daemons &middot; Zero <code>pmset disablesleep</code> hacks
 </p>
 
 <p align="center">
@@ -19,7 +19,7 @@
 
 ---
 
-> ***Agrypnia*** (*Greek ἀγρυπνία* — intentional, lucid wakefulness through darkness): keep your MacBook's silicon awake beneath a closed lid on AC power, automatically promote AC-plug wake into FullWake with an on-demand HiDPI virtual display pre-mounted while keeping the built-in panel physically OFF, and sleep natively on battery.
+> ***Agrypnia*** (*Greek ἀγρυπνία* — intentional, lucid wakefulness through darkness): one self-contained macOS menu-bar app that keeps your MacBook awake beneath a closed lid on AC power, isolates Remote Desktop onto an on-demand HiDPI virtual display while keeping the physical panel off, sleeps cleanly on battery with zero power drain, and wakes straight back into FullWake when AC returns.
 
 <p align="center">
   <img src="assets/preview-light.png" width="340" alt="Agrypnia Light Appearance" />
@@ -29,16 +29,16 @@
 
 ---
 
-## Why Agrypnia Exists
+## Single-Mode Behavior
 
-Every conventional workaround for keeping a MacBook awake with the lid closed on AC power breaks macOS power management or display isolation in a different way:
+No cryptic toggles, no detached root daemons, no `sudo` required. Toggle `Agrypnia` off or quit the app and every power assertion and virtual display is released immediately.
 
-| Mechanism | Global `SleepDisabled` | DarkWake AC-Plug Wake | Remote Desktop Keeps Closed Panel OFF | Crash / `SIGKILL` Safety | Closed-Lid Unplug Sleep |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **`Agrypnia` (`AppliesOnLidClose` + Auto-FullWake Virtual Display)** | **Always `0`** | **Instant FullWake + Virtual Display** | **Yes (pre-mounted HiDPI virtual display)** | **Auto-reclaimed in ms** | **Native XNU kernel replay** |
-| `pmset -a disablesleep 1/0` scripts | Locked to `1` (kills manual sleep) | No | No (HID lights closed panel) | Permanently stuck disabled | Requires manual `pmset sleepnow` |
-| Always-on dummy display utilities | `0` | N/A | Leaves phantom display when lid is open | Session config persists | Native |
-| Direct `RootDomainUserClient` selector `12` | `0` | Overwritten by `powerd` | No | Mask leaked on crash | Native XNU replay |
+| State Transition | What Agrypnia Does |
+| :--- | :--- |
+| **Lid Closed + AC Attached** | Spins up an on-demand HiDPI `CGVirtualDisplay` matching your built-in display geometry (`WindowServer` sets `DesktopMode = 1` and `IOMFB` powers the built-in panel off to `power_state = 0`). Remote Desktop (UU Remote, VNC, Screen Sharing, RustDesk) renders smoothly on the virtual display without ever lighting up the closed screen. |
+| **Lid Closed + Unplug AC** | Immediately releases all power assertions so XNU enters native battery sleep with zero drain (`WindowServer` sets `DesktopModeAppliesOnBatteryPower = 0`, so sleep proceeds cleanly with zero stall). |
+| **Sleeping Closed + Plug AC** | Immediately arms `AppliesOnLidClose` + `NetworkClientActive` and invokes `IOPMAssertionDeclareUserActivity` to promote `DarkWake -> FullWake` in milliseconds with the virtual display ready and the built-in panel dark. |
+| **Lid Opened / Physical Monitor Attached** | `IOMFB` natively restores the built-in panel (~74ms), windows glide back smoothly, and `Agrypnia` destroys the virtual display ~350ms later — zero phantom displays during open-lid use. |
 
 ---
 
@@ -46,56 +46,22 @@ Every conventional workaround for keeping a MacBook awake with the lid closed on
 
 ### 1. Native Clamshell Gate (`IOPMrootDomain` + `powerd`)
 
-Disassembling macOS `/System/Library/CoreServices/powerd.bundle/powerd` alongside Apple's XNU (`iokit/Kernel/IOPMrootDomain.cpp`) exposes the exact native gate Apple's own services use:
+- Global `SleepDisabled` stays `0` at all times — Apple Menu Sleep, power-button sleep, and open-lid idle display sleep remain 100% native.
+- When SIP/AMFI are disabled, `Agrypnia.app` signs with a single private entitlement (`com.apple.private.iokit.assertonlidclose`) so `powerd`'s `EvaluateClamshell` holds XNU's `clamshellSleepDisableMask` and sets `canSustainFullWake` (`0x101`) directly.
+- On stock **SIP-enabled** Macs, `Agrypnia.app` automatically falls back to standard `PreventSystemSleep` + closed-lid `CGVirtualDisplay` (`WindowServer` native `DesktopMode = 1`) with zero errors.
+- If `Agrypnia.app` quits or is `SIGKILL`'d, Mach port death reclaims all assertions in milliseconds.
 
-```cpp
-bool IOPMrootDomain::shouldSleepOnClamshellClosed(void) {
-    if (!clamshellExists) return false;
-    return !clamshellDisabled && !(desktopMode && acAdaptorConnected) && !clamshellSleepDisableMask;
-}
-```
+### 2. Instant FullWake Promotion on AC Plug
 
-- `powerd`'s `EvaluateClamshell` toggles XNU's `clamshellSleepDisableMask` whenever any active `PreventSystemSleep`, `UserIsActive`, or `DisplayWake` assertion carries `AppliesOnLidClose = kCFBooleanTrue` (gated by a single private entitlement: `com.apple.private.iokit.assertonlidclose`).
-- Global `SleepDisabled` stays `0` at all times — Apple Menu Sleep, power-button sleep, and idle sleep remain 100% native.
-- When AC is removed while closed, releasing the assertion drops `clamshellSleepDisableMask` back to `0`, causing XNU `setClamShellSleepDisable()` to replay `kLocalEvalClamshellCommand` and sleep natively in-kernel.
-- If `Agrypnia` exits or is `SIGKILL`'d, Mach port death immediately reclaims the assertion.
+When a sleeping closed MacBook is plugged into AC power, SMC triggers a `USB-C_plug` DarkWake (`kIOPMSystemCapabilityCPU = 1`, `kIOPMSystemCapabilityGraphics = 0`):
 
-### 2. Automatic DarkWake &rarr; FullWake Promotion on AC Plug
+- Disassembling `powerd`'s `canSustainFullWake` gate shows that `DarkWake -> FullWake` while closed is only permitted once `AppliesOnLidClose` or `DesktopMode` is active.
+- `Agrypnia` enforces the exact sequence: acquires `PreventSystemSleep` (`AppliesOnLidClose = true`) + `NetworkClientActive` first, then invokes `IOPMAssertionDeclareUserActivity(..., kIOPMUserActiveLocal, ...)` so `powerd` promotes straight into **FullWake** with the virtual display pre-mounted and the built-in panel off.
 
-When a sleeping, closed MacBook is plugged into AC power, SMC wakes into **DarkWake** (`kIOPMSystemCapabilityCPU = 1`, `kIOPMSystemCapabilityGraphics = 0`):
+### 3. On-Demand Virtual Display &amp; Emergency Recovery (`⌃⌥⌘R`)
 
-- Disassembling `powerd`'s `canSustainFullWake` gate reveals why naive wake calls fail while closed: `powerd` only permits `DarkWake -> FullWake` while `AppleClamshellState = Yes` if bit `0` of its internal clamshell-disable state is already set (`0x101`).
-- `Agrypnia` enforces the exact ordering: it acquires `PreventSystemSleep` with `AppliesOnLidClose = true` + `NetworkClientActive` **first** (setting `powerd`'s state bit), and immediately invokes `IOPMAssertionDeclareUserActivity(..., kIOPMUserActiveLocal, ...)` so `powerd` promotes the system straight into **FullWake** — in both logged-in GUI mode and pre-login `--daemon` mode.
-- The instant graphics come online (`NSWorkspaceDidWakeNotification` / `NSWorkspaceScreensDidWakeNotification` + 250ms readiness poll), `Agrypnia.app` pre-mounts the closed-lid HiDPI virtual display and disconnects the built-in panel so Remote Desktop sessions connect directly to a live virtual desktop with zero wake delay.
-
-### 3. On-Demand Closed-Lid Virtual Display (Remote Desktop Safe)
-
-With `AppliesOnLidClose` alone, macOS natively powers down the built-in panel on lid close — **until** a Remote Desktop client (UU Remote, VNC, macOS Screen Sharing, RustDesk, Parsec) connects and injects HID input, which wakes the closed internal panel when no other display exists.
-
-`Agrypnia.app` solves this with zero phantom screens during normal open-lid use:
-
-- **Created strictly on demand**: spins up a native `CGVirtualDisplay` (HiDPI 2x matching your built-in display's logical geometry + standard 16:10 / 16:9 modes) the moment the lid closes on AC (and keeps it mounted across closed-lid sleep/unplug cycles since `WindowServer` sets `DesktopModeAppliesOnBatteryPower = 0`, allowing instant battery sleep with zero 10s sleep delay and ~8ms FullWake restoration when AC returns).
-- **Native `IOMFB` Clamshell Panel Off**: once `CGVirtualDisplay` is online with the lid closed, `WindowServer` automatically asserts `DesktopMode = 1` and `IOMFB` holds the physical built-in display at `power_state = 0` even across Remote Desktop wakes, restoring it natively in ~74ms when you open the lid. Session-scoped `CGSConfigureDisplayEnabled(false)` acts only as a belt-and-suspenders fallback if the built-in display ever remains online while closed.
-- **Zero-flicker lid-open restoration**: on lid open, waits ~350ms after `IOMFB` brings the built-in display online so windows glide back smoothly, then destroys the virtual display (leaving zero phantom screens during normal open-lid use). Also yields immediately if a physical external monitor is connected.
-- **Emergency Built-in Display Recovery (`⌃⌥⌘R`)**: registered globally via Carbon `RegisterEventHotKey` (**zero Accessibility permission required**). Pressing **`⌃⌥⌘R`** anywhere (or clicking the `⌃⌥⌘R` keycap pill, or running `agrypnia --restore-display` over SSH) scans `CGSGetDisplayList` including offline slots, force-enables every built-in display, runs `SLSDetectDisplays`, declares user activity to wake the backlight, and plays an audio beep confirmation.
-
----
-
-## Architecture &amp; Features
-
-- **Unified Universal Binary (`arm64` + `x86_64`)**: One compact binary inside `Agrypnia.app` powers both the adaptive Light/Dark AppKit menu-bar HUD and the pure headless C11 daemon/CLI (`NSApplication` is never initialized in `--daemon` / `--status` / `--check` / `--restore-display` modes).
-- **Single Private Entitlement**: Requires only `com.apple.private.iokit.assertonlidclose`.
-- **0.0% Idle CPU**: Pure `CFRunLoop` event dispatch via `IOPSNotificationCreateRunLoopSource`, `IOServiceAddInterestNotification` (`IOPMrootDomain` &amp; `AppleSmartBattery`), and async-signal-safe shutdown.
-- **AlDente &amp; Charge-Limiter Safe**: Reads `AppleSmartBattery::ExternalConnected` directly so paused charging at a charge cap never false-triggers battery sleep.
-- **Optional GaN PD Debounce**: Default `Off` (`0s`) for instant native sleep on unplug; optional `5s` / `10s` toggle for multi-port GaN chargers that drop VBUS during port renegotiation.
-- **Seamless GUI + LaunchDaemon Coexistence**: Run `Agrypnia.app` standalone without `sudo`, or pair it with the optional pre-login root `LaunchDaemon` — `Agrypnia.app` defers the `powerd` assertion to the daemon while continuing to manage the on-demand virtual display in your logged-in session.
-
----
-
-## Prerequisites
-
-- **Standard GUI Mode (Logged-In Desktop)**: Works out of the box even with **SIP enabled** — `Agrypnia.app` uses standard `PreventSystemSleep` + on-demand `CGVirtualDisplay` (which triggers native `WindowServer` `DesktopMode = 1` on lid close with `IOMFB` panel hardware-OFF).
-- **Pre-Login Headless Daemon &amp; Full Kernel Gate (Optional)**: If you also want `com.apple.private.iokit.assertonlidclose` (`AppliesOnLidClose = 1`) for pre-login `--daemon` vigil and zero-gap clamshell protection, disable SIP (`csrutil status` &rarr; `disabled`) and set `amfi_get_out_of_my_way=1` in NVRAM `boot-args`.
+- **Native `IOMFB` Panel Off**: Once `CGVirtualDisplay` comes online with the lid closed, `WindowServer` enters native Clamshell `DesktopMode = 1` and `IOMFB` keeps `display_id = 1` at `power_state = 0` even across Remote Desktop wakes, restoring it natively when the lid opens. Session-scoped `CGSConfigureDisplayEnabled(false)` acts only as a fallback if the built-in display remains online while closed.
+- **Zero-Permission Global Panic Hotkey (`⌃⌥⌘R`)**: Registered via Carbon `RegisterEventHotKey` (**zero Accessibility permission required**). Pressing **`⌃⌥⌘R`** anywhere (or clicking **`⌃⌥⌘R`** inside the HUD, or running `agrypnia --restore-display` over SSH) scans `CGSGetDisplayList` including offline slots, force-enables every built-in display, invokes `SLSDetectDisplays`, wakes the backlight, and plays an audio beep confirmation.
 
 ---
 
@@ -107,9 +73,9 @@ With `AppliesOnLidClose` alone, macOS natively powers down the built-in panel on
 brew install --cask aotianneo/tap/agrypnia
 ```
 
-This installs `/Applications/Agrypnia.app`, removes quarantine attributes, and links the `agrypnia` CLI onto your `PATH`.
+Installs `/Applications/Agrypnia.app`, removes quarantine attributes, and links the `agrypnia` helper CLI onto your `PATH`.
 
-Verify all subsystems immediately:
+Verify immediately:
 
 ```zsh
 agrypnia --check
@@ -118,49 +84,30 @@ agrypnia --status
 
 ### Option 2: Build &amp; Install from Source
 
-Requires Xcode Command Line Tools (`clang`, `codesign`, `make`, `iconutil`).
+Requires Xcode Command Line Tools (`clang`, `codesign`, `make`, `iconutil`). No `sudo` required.
 
 ```zsh
 git clone https://github.com/AotianNeo/Agrypnia.git
 cd Agrypnia
 
-# Compile Universal binary (arm64 + x86_64), generate .icns, ad-hoc sign with entitlement
-make app
-
-# Verify powerd entitlement, DarkWake NetworkClientActive & CGVirtualDisplay readiness
-make check
-
-# Install standalone AppKit app to /Applications/Agrypnia.app (no sudo required)
-./install.sh --app
+# Compile Universal binary (arm64 + x86_64), generate .icns, ad-hoc sign, install & launch
+./install.sh
 ```
-
-### Option 3: Pre-Login Headless System LaunchDaemon (Optional)
-
-If you want closed-lid vigil &amp; DarkWake AC-plug wake active even before macOS login (e.g. headless SSH recovery after reboot):
-
-```zsh
-sudo ./install.sh --daemon
-```
-
-This installs `/Applications/Agrypnia.app`, registers `/Library/LaunchDaemons/com.aotianneo.agrypnia.plist`, retires legacy `pmset disablesleep` daemons if present, and resets `pmset -a disablesleep 0`.
 
 ---
 
-## CLI &amp; Emergency Recovery Reference
+## CLI Utilities
 
 ```text
-agrypnia [gui options]          Launch adaptive AppKit menu-bar control surface
-agrypnia --daemon [options]     Run headless pure-C daemon (LaunchDaemon)
-agrypnia --status               Live power, lid, DarkWake & assertion telemetry
+agrypnia [options]              Launch adaptive AppKit menu-bar app
+agrypnia --status               Live power, lid & assertion telemetry
 agrypnia --check                Self-check powerd entitlement, NetAcc & virtual display
 agrypnia --restore-display      Emergency restore of built-in display & backlight wake
 
 Options:
   --show                        Open frosted HUD panel immediately on launch
-  --ac-grace <sec>              Optional GaN PD debounce on AC drop while closed (default: 0)
-  --no-network                  Do not hold NetworkClientActive during DarkWake
-  --log <path>                  Append headless daemon logs to file
-  --verbose                     Log all IOKit/IOPS notifications
+  --version                     Print version
+  -h, --help                    Show this help
 ```
 
 Global emergency hotkey while `Agrypnia.app` is running: **`⌃⌥⌘R`** (`Control + Option + Command + R`).
@@ -171,8 +118,8 @@ Global emergency hotkey while `Agrypnia.app` is running: **`⌃⌥⌘R`** (`Cont
 # If installed via Homebrew Cask
 brew uninstall --cask --zap agrypnia
 
-# If installed via install.sh
-./uninstall.sh         # or: sudo ./uninstall.sh (if LaunchDaemon was installed)
+# If installed from source
+./uninstall.sh
 ```
 
 ---

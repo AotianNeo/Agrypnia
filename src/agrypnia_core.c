@@ -13,8 +13,6 @@
 #include <IOKit/pwr_mgt/IOPM.h>
 
 #include <errno.h>
-#include <fcntl.h>
-#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,7 +46,6 @@ static agrypnia_state_cb g_state_cb = NULL;
 static agrypnia_log_cb g_log_cb = NULL;
 static void *g_cb_ctx = NULL;
 
-static FILE *g_log_fp = NULL;
 static bool g_running = false;
 static bool g_initialized = false;
 
@@ -68,16 +65,9 @@ static CFRunLoopTimerRef g_promote_poll_timer = NULL;
 static int g_promote_poll_ticks = 0;
 static IOReturn g_last_error = kIOReturnSuccess;
 
-static CFRunLoopTimerRef g_ac_grace_timer = NULL;
-static CFRunLoopTimerRef g_grace_tick_timer = NULL;
-static CFAbsoluteTime g_grace_deadline = 0;
-
 static bool g_last_ac = false;
 static bool g_last_lid_closed = false;
 static bool g_last_dark_wake = false;
-
-static int g_sig_pipe[2] = {-1, -1};
-static CFFileDescriptorRef g_sig_cfd = NULL;
 
 /* -------------------------------------------------------------------------- */
 /* Logging                                                                    */
@@ -105,10 +95,7 @@ static void core_log(bool debug_only, const char *fmt, ...) {
     vsnprintf(msg, sizeof(msg), fmt, ap);
     va_end(ap);
 
-    if (g_log_fp) {
-        fprintf(g_log_fp, "%s.%03ld [agrypnia] %s\n", full_tbuf, ts.tv_nsec / 1000000L, msg);
-        fflush(g_log_fp);
-    } else if (!g_log_cb) {
+    if (!g_log_cb) {
         fprintf(stderr, "%s.%03ld [agrypnia] %s\n", full_tbuf, ts.tv_nsec / 1000000L, msg);
         fflush(stderr);
     }
@@ -351,10 +338,6 @@ static void release_network_assertion(const char *reason) {
 }
 
 static void ensure_network_assertion_held(const char *reason) {
-    if (!g_cfg.keep_network) {
-        release_network_assertion("disabled");
-        return;
-    }
     if (g_network_assertion_id != kIOPMNullAssertionID) {
         if (verify_assertion_alive(g_network_assertion_id)) {
             return;
@@ -366,7 +349,7 @@ static void ensure_network_assertion_held(const char *reason) {
     IOReturn ret = create_network_assertion(&aid);
     if (ret == kIOReturnSuccess) {
         g_network_assertion_id = aid;
-        core_log(false, "DarkWake network armed — NetworkClientActive #%u [%s]", aid, reason);
+        core_log(true, "NetworkClientActive #%u armed [%s]", aid, reason);
     } else {
         core_log(false, "NetworkClientActive failed: 0x%x", ret);
     }
@@ -381,16 +364,6 @@ static void ensure_assertions_held(const char *reason) {
     }
 
     if (g_assertion_id == kIOPMNullAssertionID) {
-        int ext_pid = -1;
-        char ext_name[128] = {0};
-        if (find_external_lid_assertion(&ext_pid, ext_name, sizeof(ext_name))) {
-            core_log(true, "External vigil active (pid=%d \"%s\"); deferring lid assertion",
-                     ext_pid, ext_name);
-            g_last_error = kIOReturnSuccess;
-            release_network_assertion("deferred-to-daemon");
-            return;
-        }
-
         IOPMAssertionID aid = kIOPMNullAssertionID;
         bool used_lid = false;
         IOReturn ret = create_lid_assertion(&aid, &used_lid);
@@ -399,9 +372,9 @@ static void ensure_assertions_held(const char *reason) {
             g_assertion_id = aid;
             g_using_lid_entitlement = used_lid;
             if (used_lid) {
-                core_log(false, "Vigil armed — AppliesOnLidClose #%u [%s]", aid, reason);
+                core_log(false, "Vigil armed · lid #%u [%s]", aid, reason);
             } else {
-                core_log(false, "Vigil armed (SIP-safe DesktopMode) — PreventSleep #%u [%s]", aid, reason);
+                core_log(false, "Vigil armed (SIP-safe) · #%u [%s]", aid, reason);
             }
         } else {
             core_log(false, "IOPMAssertionCreateWithProperties failed: 0x%x", ret);
@@ -517,17 +490,10 @@ void agrypnia_query_snapshot(agrypnia_snapshot_t *out_snap) {
     out_snap->external_assertion = find_external_lid_assertion(
         &out_snap->external_pid, out_snap->external_name, sizeof(out_snap->external_name));
 
-    if (g_ac_grace_timer != NULL && g_grace_deadline > 0) {
-        double rem = g_grace_deadline - CFAbsoluteTimeGetCurrent();
-        out_snap->grace_remaining_sec = rem > 0.0 ? (int)(rem + 0.999) : 0;
-    }
-
     if (g_last_error == kIOReturnNotPrivileged) {
         out_snap->phase = AGRYPNIA_PHASE_ENTITLEMENT_ERROR;
     } else if (!g_cfg.enabled && g_running) {
-        out_snap->phase = out_snap->external_assertion ? AGRYPNIA_PHASE_EXTERNAL_DAEMON : AGRYPNIA_PHASE_PAUSED;
-    } else if (out_snap->grace_remaining_sec > 0) {
-        out_snap->phase = AGRYPNIA_PHASE_PD_DEBOUNCE;
+        out_snap->phase = AGRYPNIA_PHASE_PAUSED;
     } else if (out_snap->holding_assertion) {
         if (out_snap->dark_wake) {
             out_snap->phase = AGRYPNIA_PHASE_VIGIL_DARKWAKE;
@@ -536,8 +502,6 @@ void agrypnia_query_snapshot(agrypnia_snapshot_t *out_snap) {
         } else {
             out_snap->phase = AGRYPNIA_PHASE_VIGIL_ARMED;
         }
-    } else if (out_snap->external_assertion) {
-        out_snap->phase = AGRYPNIA_PHASE_EXTERNAL_DAEMON;
     } else {
         out_snap->phase = AGRYPNIA_PHASE_STANDBY_BATTERY;
     }
@@ -550,65 +514,12 @@ static void notify_state_observer(void) {
     g_state_cb(&snap, g_cb_ctx);
 }
 
-/* -------------------------------------------------------------------------- */
-/* Optional Multi-Port GaN PD Debounce Timer                                  */
-/* -------------------------------------------------------------------------- */
-
 static void cancel_timer(CFRunLoopTimerRef *timer_ptr) {
     if (*timer_ptr != NULL) {
         CFRunLoopTimerInvalidate(*timer_ptr);
         CFRelease(*timer_ptr);
         *timer_ptr = NULL;
     }
-}
-
-static void cancel_ac_grace_timers(void) {
-    cancel_timer(&g_ac_grace_timer);
-    cancel_timer(&g_grace_tick_timer);
-    g_grace_deadline = 0;
-}
-
-static void on_grace_tick(CFRunLoopTimerRef timer, void *info) {
-    (void)timer;
-    (void)info;
-    notify_state_observer();
-}
-
-static void on_ac_grace_timeout(CFRunLoopTimerRef timer, void *info) {
-    (void)timer;
-    (void)info;
-    cancel_ac_grace_timers();
-
-    bool ac = is_ac_attached();
-    bool closed = is_lid_closed();
-    if (!ac) {
-        core_log(false, "AC loss confirmed after %ds (lid=%s) -> releasing for native kernel sleep",
-                 g_cfg.ac_grace_sec, closed ? "closed" : "open");
-        release_all_assertions("ac-loss-confirmed");
-    } else {
-        core_log(false, "AC restored before debounce elapsed -> maintaining vigil");
-    }
-    notify_state_observer();
-}
-
-static void schedule_ac_grace_timer(void) {
-    if (g_ac_grace_timer != NULL) {
-        return;
-    }
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    g_grace_deadline = now + (CFAbsoluteTime)g_cfg.ac_grace_sec;
-
-    g_ac_grace_timer = CFRunLoopTimerCreate(
-        kCFAllocatorDefault, g_grace_deadline, 0, 0, 0, on_ac_grace_timeout, NULL);
-    CFRunLoopAddTimer(CFRunLoopGetCurrent(), g_ac_grace_timer, kCFRunLoopDefaultMode);
-
-    if (g_state_cb) {
-        g_grace_tick_timer = CFRunLoopTimerCreate(
-            kCFAllocatorDefault, now + 1.0, 1.0, 0, 0, on_grace_tick, NULL);
-        CFRunLoopAddTimer(CFRunLoopGetCurrent(), g_grace_tick_timer, kCFRunLoopDefaultMode);
-    }
-
-    core_log(false, "AC dropped while closed -> %ds GaN PD debounce active", g_cfg.ac_grace_sec);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -630,7 +541,6 @@ static void evaluate_policy(const char *trigger) {
              trigger, ac, closed ? "closed" : "open", dw ? "DarkWake" : "FullWake");
 
     if (!g_cfg.enabled) {
-        cancel_ac_grace_timers();
         release_all_assertions("paused");
         g_last_ac = ac;
         g_last_lid_closed = closed;
@@ -641,27 +551,15 @@ static void evaluate_policy(const char *trigger) {
     }
 
     if (ac) {
-        cancel_ac_grace_timers();
         ensure_assertions_held(trigger);
-        if (closed && dw &&
-            (g_assertion_id != kIOPMNullAssertionID || find_external_lid_assertion(NULL, NULL, 0))) {
+        if (closed && dw && g_assertion_id != kIOPMNullAssertionID) {
             promote_darkwake_to_fullwake(trigger);
         } else {
             cancel_promote_poll_timer();
         }
-    } else if (!closed) {
-        cancel_ac_grace_timers();
-        release_all_assertions("battery-lid-open");
     } else {
         cancel_promote_poll_timer();
-        /* Battery + Lid Closed: immediate native kernel sleep unless GaN debounce > 0 */
-        if (g_assertion_id != kIOPMNullAssertionID) {
-            if (g_cfg.ac_grace_sec > 0) {
-                schedule_ac_grace_timer();
-            } else {
-                release_all_assertions("battery-lid-closed");
-            }
-        }
+        release_all_assertions(closed ? "battery-lid-closed" : "battery-lid-open");
     }
 
     g_last_ac = ac;
@@ -714,39 +612,14 @@ static void on_battery_interest(void *refcon, io_service_t service,
     }
 }
 
-static void posix_signal_handler(int sig) {
-    uint8_t b = (uint8_t)sig;
-    if (g_sig_pipe[1] >= 0) {
-        ssize_t unused = write(g_sig_pipe[1], &b, 1);
-        (void)unused;
-    }
-}
-
-static void on_signal_pipe_readable(CFFileDescriptorRef f, CFOptionFlags flags, void *info) {
-    (void)flags;
-    (void)info;
-
-    int fd = CFFileDescriptorGetNativeDescriptor(f);
-    uint8_t sig = 0;
-    while (read(fd, &sig, 1) > 0) {
-        core_log(false, "Signal %u received -> shutting down cleanly", (unsigned)sig);
-    }
-
-    agrypnia_engine_stop();
-    CFRunLoopStop(CFRunLoopGetCurrent());
-}
-
 /* -------------------------------------------------------------------------- */
 /* Public Engine API                                                          */
 /* -------------------------------------------------------------------------- */
 
 agrypnia_config_t agrypnia_default_config(void) {
     agrypnia_config_t c;
-    c.ac_grace_sec = 0;       /* Instant native sleep on unplug; optional 5s/10s for multi-port GaN */
-    c.keep_network = true;    /* Keep DarkWake Wi-Fi/SSH/background services alive on AC plug */
     c.enabled = true;
     c.verbose = false;
-    c.log_path = NULL;
     return c;
 }
 
@@ -764,10 +637,6 @@ bool agrypnia_engine_start(const agrypnia_config_t *cfg,
     g_cb_ctx = ctx;
     g_last_error = kIOReturnSuccess;
     g_initialized = false;
-
-    if (g_cfg.log_path) {
-        g_log_fp = fopen(g_cfg.log_path, "a");
-    }
 
     if (!open_iokit_services()) {
         core_log(false, "FATAL: cannot open IOPMrootDomain");
@@ -801,8 +670,7 @@ bool agrypnia_engine_start(const agrypnia_config_t *cfg,
     }
 
     g_running = true;
-    core_log(false, "Engine v%s online (net=%s pd=%ds)",
-             AGRYPNIA_VERSION, g_cfg.keep_network ? "on" : "off", g_cfg.ac_grace_sec);
+    core_log(false, "Engine v%s online · app-managed vigil", AGRYPNIA_VERSION);
 
     evaluate_policy("startup");
     return true;
@@ -814,7 +682,6 @@ void agrypnia_engine_stop(void) {
     }
     g_running = false;
 
-    cancel_ac_grace_timers();
     release_all_assertions("shutdown");
 
     if (g_ps_source) {
@@ -834,10 +701,6 @@ void agrypnia_engine_stop(void) {
         IONotificationPortDestroy(g_notify_port);
         g_notify_port = NULL;
     }
-    if (g_log_fp) {
-        fclose(g_log_fp);
-        g_log_fp = NULL;
-    }
 }
 
 void agrypnia_engine_set_enabled(bool enabled) {
@@ -845,23 +708,6 @@ void agrypnia_engine_set_enabled(bool enabled) {
     g_cfg.enabled = enabled;
     g_last_error = kIOReturnSuccess;
     evaluate_policy(enabled ? "ui-resume" : "ui-pause");
-}
-
-void agrypnia_engine_set_ac_grace(int seconds) {
-    if (seconds < 0) seconds = 0;
-    g_cfg.ac_grace_sec = seconds;
-    core_log(false, "GaN PD debounce set to %ds", seconds);
-    notify_state_observer();
-}
-
-void agrypnia_engine_set_keep_network(bool keep_network) {
-    if (g_cfg.keep_network == keep_network) return;
-    g_cfg.keep_network = keep_network;
-    if (g_assertion_id != kIOPMNullAssertionID) {
-        ensure_network_assertion_held("ui-net-toggle");
-    }
-    core_log(false, "DarkWake network keep-alive: %s", keep_network ? "on" : "off");
-    notify_state_observer();
 }
 
 void agrypnia_engine_refresh(void) {
@@ -953,48 +799,6 @@ int agrypnia_cli_check(void) {
         printf("  [WARN] Global SleepDisabled is Yes; run 'sudo pmset -a disablesleep 0'\n");
     } else {
         printf("  [OK]   Global SleepDisabled is No (native sleep intact)\n");
-    }
-    return 0;
-}
-
-int agrypnia_cli_daemon(const agrypnia_config_t *cfg) {
-    signal(SIGPIPE, SIG_IGN);
-    if (pipe(g_sig_pipe) == 0) {
-        fcntl(g_sig_pipe[0], F_SETFL, O_NONBLOCK);
-        fcntl(g_sig_pipe[1], F_SETFL, O_NONBLOCK);
-        g_sig_cfd = CFFileDescriptorCreate(
-            kCFAllocatorDefault, g_sig_pipe[0], true, on_signal_pipe_readable, NULL);
-        if (g_sig_cfd) {
-            CFFileDescriptorEnableCallBacks(g_sig_cfd, kCFFileDescriptorReadCallBack);
-            CFRunLoopSourceRef sig_src = CFFileDescriptorCreateRunLoopSource(
-                kCFAllocatorDefault, g_sig_cfd, 0);
-            if (sig_src) {
-                CFRunLoopAddSource(CFRunLoopGetCurrent(), sig_src, kCFRunLoopDefaultMode);
-                CFRelease(sig_src);
-            }
-        }
-        struct sigaction sa;
-        memset(&sa, 0, sizeof(sa));
-        sa.sa_handler = posix_signal_handler;
-        sigaction(SIGINT, &sa, NULL);
-        sigaction(SIGTERM, &sa, NULL);
-    }
-
-    if (!agrypnia_engine_start(cfg, NULL, NULL, NULL)) {
-        return 1;
-    }
-
-    CFRunLoopRun();
-
-    agrypnia_engine_stop();
-    if (g_sig_cfd) {
-        CFFileDescriptorInvalidate(g_sig_cfd);
-        CFRelease(g_sig_cfd);
-        g_sig_cfd = NULL;
-    }
-    if (g_sig_pipe[1] >= 0) {
-        close(g_sig_pipe[1]);
-        g_sig_pipe[1] = -1;
     }
     return 0;
 }

@@ -721,8 +721,7 @@ static void on_cg_display_reconfig(CGDirectDisplayID display,
 
     /* Spin up virtual display immediately on closed-lid + AC (even during brief
      * initial DarkWake transition so WindowServer sets DesktopMode=1 right away). */
-    bool vigilEffective = (snap.holding_assertion || snap.external_assertion);
-    if (vigilEffective && snap.ac_attached && snap.lid_closed) {
+    if (snap.holding_assertion && snap.ac_attached && snap.lid_closed) {
         [self activateVirtualDisplay];
     }
 }

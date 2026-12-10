@@ -28,7 +28,7 @@
 extern "C" {
 #endif
 
-#define AGRYPNIA_VERSION "1.2.0"
+#define AGRYPNIA_VERSION "1.3.0"
 
 typedef enum {
     AGRYPNIA_PHASE_PAUSED = 0,
@@ -36,17 +36,12 @@ typedef enum {
     AGRYPNIA_PHASE_VIGIL_ARMED,
     AGRYPNIA_PHASE_VIGIL_CLOSED,
     AGRYPNIA_PHASE_VIGIL_DARKWAKE,
-    AGRYPNIA_PHASE_PD_DEBOUNCE,
-    AGRYPNIA_PHASE_EXTERNAL_DAEMON,
     AGRYPNIA_PHASE_ENTITLEMENT_ERROR
 } agrypnia_phase_t;
 
 typedef struct {
-    int ac_grace_sec;       /* Optional multi-port GaN PD debounce (default: 0 = instant) */
-    bool keep_network;      /* Hold NetworkClientActive on AC for DarkWake SSH/services (default: true) */
     bool enabled;           /* Master vigil enable switch */
     bool verbose;
-    const char *log_path;
 } agrypnia_config_t;
 
 typedef struct {
@@ -64,10 +59,9 @@ typedef struct {
     IOPMAssertionID assertion_id;
     bool holding_network;   /* True if this process owns NetworkClientActive */
     IOPMAssertionID network_assertion_id;
-    bool external_assertion;/* True if another process (e.g. root LaunchDaemon) holds AppliesOnLidClose */
+    bool external_assertion;/* True if another process still holds AppliesOnLidClose */
     int external_pid;
     char external_name[128];
-    int grace_remaining_sec;/* >0 while in AGRYPNIA_PHASE_PD_DEBOUNCE */
     IOReturn last_error;
 } agrypnia_snapshot_t;
 
@@ -93,8 +87,6 @@ bool agrypnia_engine_start(const agrypnia_config_t *cfg,
 void agrypnia_engine_stop(void);
 
 void agrypnia_engine_set_enabled(bool enabled);
-void agrypnia_engine_set_ac_grace(int seconds);
-void agrypnia_engine_set_keep_network(bool keep_network);
 void agrypnia_engine_refresh(void);
 
 void agrypnia_query_snapshot(agrypnia_snapshot_t *out_snap);
@@ -102,7 +94,6 @@ agrypnia_check_result_t agrypnia_run_self_check(void);
 
 int agrypnia_cli_status(void);
 int agrypnia_cli_check(void);
-int agrypnia_cli_daemon(const agrypnia_config_t *cfg);
 
 #ifdef __cplusplus
 }

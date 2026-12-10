@@ -1,5 +1,5 @@
 CC         := clang
-VERSION    := 1.2.0
+VERSION    := 1.3.0
 ARCHFLAGS  ?= -arch arm64 -arch x86_64
 CFLAGS     := -O2 -std=c11 $(ARCHFLAGS) -Wall -Wextra -Werror -Wpedantic
 OBJCFLAGS  := -O2 -fobjc-arc $(ARCHFLAGS) -Wall -Wextra -Werror
@@ -15,7 +15,7 @@ APP_OBJ    := build/agrypnia_app.o
 ICON_TOOL  := build/gen_icon
 DIST_ZIP   := dist/Agrypnia-$(VERSION).zip
 
-.PHONY: all app release check status preview install-app install-daemon uninstall clean
+.PHONY: all app release check status preview install uninstall clean
 
 all: app
 
@@ -67,11 +67,8 @@ preview: app
 	$(BIN_PATH) --preview-appearance light --render-preview assets/preview-light.png
 	$(BIN_PATH) --preview-appearance dark --render-preview assets/preview-dark.png
 
-install-app: app
-	./install.sh --app
-
-install-daemon: app
-	./install.sh --daemon
+install: app
+	./install.sh
 
 uninstall:
 	./uninstall.sh
