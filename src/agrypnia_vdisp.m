@@ -184,6 +184,7 @@ void agrypnia_vdisp_check_support(bool *out_has_vdisp, bool *out_has_disconnect)
 @property (nonatomic) CGSize builtinMM;
 @property (nonatomic) uint32_t virtualW;
 @property (nonatomic) uint32_t virtualH;
+@property (nonatomic) uint32_t virtualHz;
 @property (nonatomic) bool supported;
 @property (nonatomic) bool canDisconnect;
 @property (nonatomic) bool builtinDisconnected;
@@ -271,6 +272,7 @@ static void on_cg_display_reconfig(CGDirectDisplayID display,
     st.builtin_display_id = self.builtinDisplayID;
     st.width = st.active ? self.virtualW : self.builtinW;
     st.height = st.active ? self.virtualH : self.builtinH;
+    st.refresh_hz = st.active ? (self.virtualHz > 0 ? self.virtualHz : 120) : 0;
     return st;
 }
 
@@ -296,7 +298,22 @@ static void on_cg_display_reconfig(CGDirectDisplayID display,
             if (mm.width >= 150.0 && mm.height >= 100.0) {
                 self.builtinMM = mm;
             }
-        } else if (d != self.virtualDisplayID) {
+        } else if (d == self.virtualDisplayID) {
+            CGDisplayModeRef curMode = CGDisplayCopyDisplayMode(d);
+            if (curMode) {
+                size_t cw = CGDisplayModeGetWidth(curMode);
+                size_t ch = CGDisplayModeGetHeight(curMode);
+                double hz = CGDisplayModeGetRefreshRate(curMode);
+                if (cw >= 800 && ch >= 600) {
+                    self.virtualW = (uint32_t)cw;
+                    self.virtualH = (uint32_t)ch;
+                }
+                if (hz > 1.0) {
+                    self.virtualHz = (uint32_t)(hz + 0.5);
+                }
+                CGDisplayModeRelease(curMode);
+            }
+        } else {
             extFound = true;
         }
     }
@@ -352,6 +369,78 @@ static void on_cg_display_reconfig(CGDirectDisplayID display,
     }
 }
 
+- (void)ensureHighRefreshModeIfNeeded {
+    if (self.virtualDisplayID == kCGNullDirectDisplay ||
+        !CGDisplayIsOnline(self.virtualDisplayID)) {
+        return;
+    }
+
+    CGDisplayModeRef cur = CGDisplayCopyDisplayMode(self.virtualDisplayID);
+    double curHz = 0.0;
+    size_t targetW = self.virtualW > 0 ? self.virtualW : 1728;
+    size_t targetH = self.virtualH > 0 ? self.virtualH : 1117;
+    if (cur) {
+        curHz = CGDisplayModeGetRefreshRate(cur);
+        size_t cw = CGDisplayModeGetWidth(cur);
+        size_t ch = CGDisplayModeGetHeight(cur);
+        if (cw >= 800 && ch >= 600) {
+            targetW = cw;
+            targetH = ch;
+        }
+        CGDisplayModeRelease(cur);
+    }
+
+    if (curHz >= 90.0) {
+        self.virtualHz = (uint32_t)(curHz + 0.5);
+        return;
+    }
+
+    /* macOS may recall an older 60Hz preference for this displayID; promote to
+     * 120Hz HiDPI (or highest available >= 120Hz at the current logical size). */
+    NSDictionary *opts = @{
+        (__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES
+    };
+    CFArrayRef modes = CGDisplayCopyAllDisplayModes(
+        self.virtualDisplayID, (__bridge CFDictionaryRef)opts);
+    if (!modes) return;
+
+    CGDisplayModeRef best = NULL;
+    double bestScore = -1.0;
+    CFIndex n = CFArrayGetCount(modes);
+    for (CFIndex i = 0; i < n; i++) {
+        CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        size_t mw = CGDisplayModeGetWidth(m);
+        size_t mh = CGDisplayModeGetHeight(m);
+        if (mw != targetW || mh != targetH) continue;
+
+        double hz = CGDisplayModeGetRefreshRate(m);
+        if (hz < 90.0) continue;
+
+        bool hidpi = (CGDisplayModeGetPixelWidth(m) > mw);
+        /* Prefer 120Hz HiDPI first so ProMotion / remote desktop matches cleanly */
+        double score = (hidpi ? 1000.0 : 0.0) +
+                       ((hz >= 119.0 && hz <= 121.0) ? 500.0 : hz);
+        if (score > bestScore) {
+            bestScore = score;
+            best = m;
+        }
+    }
+
+    if (best) {
+        CGDisplayConfigRef cfg = NULL;
+        if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess && cfg) {
+            if (CGConfigureDisplayWithDisplayMode(cfg, self.virtualDisplayID, best, NULL) == kCGErrorSuccess &&
+                CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession) == kCGErrorSuccess) {
+                double newHz = CGDisplayModeGetRefreshRate(best);
+                self.virtualHz = (uint32_t)(newHz + 0.5);
+            } else {
+                CGCancelDisplayConfiguration(cfg);
+            }
+        }
+    }
+    CFRelease(modes);
+}
+
 - (void)waitForVirtualOnlineAndDisconnect:(uint64_t)gen attempt:(int)attempt {
     if (self.generation != gen || !self.virtualDisplay) {
         return;
@@ -372,20 +461,22 @@ static void on_cg_display_reconfig(CGDirectDisplayID display,
         return;
     }
 
+    [self ensureHighRefreshModeIfNeeded];
     [self refreshDisplayTopology];
     if (self.hasPhysicalExternal) {
         [self teardownImmediate:@"external-display-detected"];
         return;
     }
 
+    uint32_t hz = self.virtualHz > 0 ? self.virtualHz : 120;
     if (self.canDisconnect && self.builtinDisplayID != kCGNullDirectDisplay) {
         /* With CGVirtualDisplay online and lid closed, WindowServer/IOMFB enters
          * native Clamshell DesktopMode (DesktopMode=1) and powers off display_id=1
          * automatically. Only invoke CGSConfigureDisplayEnabled(false) if the
          * built-in display is STILL online after 400ms (belt-and-suspenders). */
         if (!CGDisplayIsOnline(self.builtinDisplayID) || CGDisplayIsAsleep(self.builtinDisplayID)) {
-            [self emitLog:[NSString stringWithFormat:@"Virtual %ux%u@2x online (0x%x) · IOMFB panel OFF",
-                           self.virtualW, self.virtualH, self.virtualDisplayID]];
+            [self emitLog:[NSString stringWithFormat:@"Virtual %ux%u@%uHz (0x%x) · IOMFB OFF",
+                           self.virtualW, self.virtualH, hz, self.virtualDisplayID]];
         } else if (attempt < 4) {
             __weak typeof(self) weakSelf = self;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC)),
@@ -399,16 +490,16 @@ static void on_cg_display_reconfig(CGDirectDisplayID display,
                                     makeOrigin:self.virtualDisplayID
                                         outErr:&err]) {
                 self.builtinDisconnected = true;
-                [self emitLog:[NSString stringWithFormat:@"Virtual %ux%u@2x online (0x%x) · panel 0x%x OFF",
-                               self.virtualW, self.virtualH, self.virtualDisplayID, self.builtinDisplayID]];
+                [self emitLog:[NSString stringWithFormat:@"Virtual %ux%u@%uHz (0x%x) · panel OFF",
+                               self.virtualW, self.virtualH, hz, self.virtualDisplayID]];
             } else {
-                [self emitLog:[NSString stringWithFormat:@"Virtual %ux%u@2x online (0x%x) · disconnect err=%d",
-                               self.virtualW, self.virtualH, self.virtualDisplayID, (int)err]];
+                [self emitLog:[NSString stringWithFormat:@"Virtual %ux%u@%uHz (0x%x) · err=%d",
+                               self.virtualW, self.virtualH, hz, self.virtualDisplayID, (int)err]];
             }
         }
     } else {
-        [self emitLog:[NSString stringWithFormat:@"Virtual %ux%u@2x online (0x%x)",
-                       self.virtualW, self.virtualH, self.virtualDisplayID]];
+        [self emitLog:[NSString stringWithFormat:@"Virtual %ux%u@%uHz online (0x%x)",
+                       self.virtualW, self.virtualH, hz, self.virtualDisplayID]];
     }
 
     [self emitChange];
@@ -493,6 +584,7 @@ static void on_cg_display_reconfig(CGDirectDisplayID display,
         { 2560, 1440 },
         { 1440, 900  }
     };
+    const CGFloat refreshRates[] = { 120.0, 144.0, 60.0 };
     NSMutableArray *modes = [NSMutableArray array];
     for (size_t i = 0; i < sizeof(presetModes) / sizeof(presetModes[0]); i++) {
         uint32_t mw = presetModes[i][0];
@@ -505,8 +597,10 @@ static void on_cg_display_reconfig(CGDirectDisplayID display,
             }
         }
         if (dup) continue;
-        id m = [[modeCls alloc] initWithWidth:mw height:mh refreshRate:60.0];
-        if (m) [modes addObject:m];
+        for (size_t r = 0; r < sizeof(refreshRates) / sizeof(refreshRates[0]); r++) {
+            id m = [[modeCls alloc] initWithWidth:mw height:mh refreshRate:refreshRates[r]];
+            if (m) [modes addObject:m];
+        }
     }
 
     AgrypniaCGVirtualDisplaySettings *settings = [[setCls alloc] init];
@@ -521,6 +615,7 @@ static void on_cg_display_reconfig(CGDirectDisplayID display,
     self.virtualDisplayID = vd.displayID;
     self.virtualW = w;
     self.virtualH = h;
+    self.virtualHz = 120;
     [self emitChange];
 
     [self waitForVirtualOnlineAndDisconnect:gen attempt:0];

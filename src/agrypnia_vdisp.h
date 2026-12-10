@@ -36,6 +36,7 @@ typedef struct {
     uint32_t builtin_display_id;
     uint32_t width;
     uint32_t height;
+    uint32_t refresh_hz;
 } agrypnia_vdisp_status_t;
 
 typedef void (^AgrypniaVDispLogBlock)(NSString *message);

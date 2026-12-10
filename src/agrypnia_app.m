@@ -366,8 +366,9 @@ static NSImage *make_menubar_icon(agrypnia_phase_t phase) {
     } else if (self.snap.dark_wake) {
         subLine = @"Promoting FullWake for virtual display...";
     } else if (self.vdispStatus.active) {
-        subLine = [NSString stringWithFormat:@"Virtual %ux%u@2x · Built-in panel OFF",
-                   self.vdispStatus.width, self.vdispStatus.height];
+        uint32_t hz = self.vdispStatus.refresh_hz > 0 ? self.vdispStatus.refresh_hz : 120;
+        subLine = [NSString stringWithFormat:@"Virtual %ux%u@%uHz · Built-in panel OFF",
+                   self.vdispStatus.width, self.vdispStatus.height, hz];
     } else {
         subLine = @"SleepDisabled=0 · Native sleep & panel";
     }
@@ -758,7 +759,7 @@ static void on_core_log_trampoline(const char *ts, const char *msg, void *ctx) {
     self.brandLabel.frame = NSMakeRect(pad + 34.0, headerY + 7.0, 108.0, 18.0);
     [vev addSubview:self.brandLabel];
 
-    self.verBadge = [self makeLabel:@"v1.3.0" size:9.2 weight:NSFontWeightMedium color:[NSColor controlAccentColor]];
+    self.verBadge = [self makeLabel:@"v1.3.1" size:9.2 weight:NSFontWeightMedium color:[NSColor controlAccentColor]];
     self.verBadge.font = [NSFont monospacedSystemFontOfSize:9.2 weight:NSFontWeightMedium];
     self.verBadge.alignment = NSTextAlignmentCenter;
     self.verBadge.wantsLayer = YES;
@@ -1137,7 +1138,8 @@ static void on_core_log_trampoline(const char *ts, const char *msg, void *ctx) {
         self.tileWake.caption = [NSString stringWithFormat:@"DarkWake -> Full · 0x%x", s.sys_caps];
         self.tileWake.dotPhase = AGRYPNIA_PHASE_VIGIL_DARKWAKE;
     } else if (vs.active) {
-        self.tileWake.value = @"Virtual · OFF";
+        uint32_t hz = vs.refresh_hz > 0 ? vs.refresh_hz : 120;
+        self.tileWake.value = [NSString stringWithFormat:@"Virtual %uHz", hz];
         self.tileWake.caption = [NSString stringWithFormat:@"%ux%u · Panel OFF",
                                  vs.width, vs.height];
         self.tileWake.dotPhase = AGRYPNIA_PHASE_VIGIL_CLOSED;

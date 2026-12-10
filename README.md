@@ -34,7 +34,7 @@ Everything is managed directly inside a single lightweight menu-bar app. No `sud
 
 | State | Behavior |
 | :--- | :--- |
-| **Lid Closed + Plugged In** | Keeps your Mac awake with the built-in display completely off, and mounts a HiDPI virtual display on demand so Remote Desktop apps connect cleanly without waking the closed screen. |
+| **Lid Closed + Plugged In** | Keeps your Mac awake with the built-in display completely off, and mounts a high-refresh (120Hz / 144Hz) HiDPI virtual display on demand so Remote Desktop apps connect cleanly without waking the closed screen. |
 | **Lid Closed + Unplugged** | Immediately releases sleep prevention so your Mac enters normal battery sleep with zero extra power drain. |
 | **Asleep Closed + Plugged In** | Automatically wakes the Mac with the virtual display ready for remote access while keeping the built-in screen dark. |
 | **Lid Open / External Monitor** | Smoothly restores the built-in screen and removes the virtual display — zero phantom displays during normal use. |
