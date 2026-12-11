@@ -2,7 +2,7 @@
 
 cask "agrypnia" do
   version "1.3.4"
-  sha256 "46c10117f6bcf12e8b4e82ab87e7e4342b45228792d80b209b163bb38babe543"
+  sha256 "46d4aecbb8c1cd261d09968906583da926bd184ea3f21754171b1462999aeaae"
 
   url "https://github.com/AotianNeo/Agrypnia/releases/download/v#{version}/Agrypnia-#{version}.zip"
   name "Agrypnia"
