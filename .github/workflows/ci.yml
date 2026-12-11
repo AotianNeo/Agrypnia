@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-lint:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build Universal macOS app
+        run: |
+          set -euo pipefail
+          make clean
+          make release
+          ARCHS=$(lipo -archs build/Agrypnia.app/Contents/MacOS/Agrypnia)
+          echo "Architectures: ${ARCHS}"
+          echo "$ARCHS" | grep -qw arm64
+          echo "$ARCHS" | grep -qw x86_64
+          codesign --verify --deep --strict --verbose=2 build/Agrypnia.app
+
+      - name: Lint Homebrew Cask
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: brew style Casks/agrypnia.rb

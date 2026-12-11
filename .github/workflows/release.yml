@@ -1,0 +1,343 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Single tag to build & release (e.g. v1.3.4). Ignored when rebuild_all is true."
+        required: false
+        type: string
+      rebuild_all:
+        description: "Rebuild and replace ALL existing v* releases from git tags"
+        required: false
+        default: false
+        type: boolean
+      update_homebrew_tap:
+        description: "Update AotianNeo/homebrew-tap and repo Cask for the latest tag"
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: agrypnia-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      tags: ${{ steps.resolve.outputs.tags }}
+      latest_tag: ${{ steps.resolve.outputs.latest_tag }}
+      should_update_tap: ${{ steps.resolve.outputs.should_update_tap }}
+    steps:
+      - name: Checkout repository tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release targets
+        id: resolve
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REBUILD_ALL: ${{ inputs.rebuild_all }}
+          UPDATE_TAP: ${{ inputs.update_homebrew_tap }}
+        run: |
+          set -euo pipefail
+          ALL_TAGS=$(git tag -l 'v*' --sort=v:refname)
+          LATEST_TAG=$(printf '%s\n' "$ALL_TAGS" | tail -n 1)
+
+          if [ -z "$LATEST_TAG" ]; then
+            echo "No v* tags found in repository" >&2
+            exit 1
+          fi
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            TARGETS=("$REF_NAME")
+            DO_TAP="true"
+          elif [ "$REBUILD_ALL" = "true" ]; then
+            mapfile -t TARGETS <<< "$ALL_TAGS"
+            DO_TAP="${UPDATE_TAP:-true}"
+          else
+            TARGET="${INPUT_TAG:-$LATEST_TAG}"
+            if ! git rev-parse -q --verify "refs/tags/${TARGET}" >/dev/null; then
+              echo "Tag not found: ${TARGET}" >&2
+              exit 1
+            fi
+            TARGETS=("$TARGET")
+            DO_TAP="${UPDATE_TAP:-true}"
+          fi
+
+          TAGS_JSON=$(printf '%s\n' "${TARGETS[@]}" | jq -R . | jq -s -c .)
+          INCLUDES_LATEST=$(printf '%s\n' "${TARGETS[@]}" | grep -Fxq "$LATEST_TAG" && echo "true" || echo "false")
+
+          if [ "$DO_TAP" = "true" ] && [ "$INCLUDES_LATEST" = "true" ]; then
+            SHOULD_UPDATE_TAP="true"
+          else
+            SHOULD_UPDATE_TAP="false"
+          fi
+
+          echo "tags=${TAGS_JSON}" >> "$GITHUB_OUTPUT"
+          echo "latest_tag=${LATEST_TAG}" >> "$GITHUB_OUTPUT"
+          echo "should_update_tap=${SHOULD_UPDATE_TAP}" >> "$GITHUB_OUTPUT"
+
+          echo "Targets: ${TAGS_JSON}"
+          echo "Latest tag: ${LATEST_TAG}"
+          echo "Update Homebrew Tap: ${SHOULD_UPDATE_TAP}"
+
+  build-and-release:
+    needs: plan
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: ${{ fromJson(needs.plan.outputs.tags) }}
+    steps:
+      - name: Checkout tag ${{ matrix.tag }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.tag }}
+
+      - name: Build Universal release archive
+        id: build
+        shell: bash
+        env:
+          TAG: ${{ matrix.tag }}
+        run: |
+          set -euo pipefail
+          VER="${TAG#v}"
+          make clean
+          make VERSION="${VER}" release
+
+          ZIP="dist/Agrypnia-${VER}.zip"
+          if [ ! -f "$ZIP" ]; then
+            echo "Expected release archive not found: ${ZIP}" >&2
+            exit 1
+          fi
+
+          ARCHS=$(lipo -archs build/Agrypnia.app/Contents/MacOS/Agrypnia)
+          echo "Built architectures: ${ARCHS}"
+          echo "$ARCHS" | grep -qw arm64
+          echo "$ARCHS" | grep -qw x86_64
+          codesign --verify --deep --strict --verbose=2 build/Agrypnia.app
+          codesign -d --entitlements :- build/Agrypnia.app
+
+          SHA=$(shasum -a 256 "$ZIP" | awk '{print $1}')
+          printf '%s  Agrypnia-%s.zip\n' "$SHA" "$VER" > "${ZIP}.sha256"
+          cat "${ZIP}.sha256"
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "zip=${ZIP}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${SHA}" >> "$GITHUB_OUTPUT"
+
+          mkdir -p release-meta
+          printf 'TAG=%s\nVERSION=%s\nSHA256=%s\n' "$TAG" "$VER" "$SHA" > "release-meta/${TAG}.env"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ steps.build.outputs.zip }}
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.build.outputs.tag }}
+          VERSION: ${{ steps.build.outputs.version }}
+          SHA256: ${{ steps.build.outputs.sha256 }}
+          LATEST_TAG: ${{ needs.plan.outputs.latest_tag }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import time
+
+          tag = os.environ["TAG"]
+          ver = os.environ["VERSION"]
+          sha = os.environ["SHA256"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          is_latest = (tag == os.environ["LATEST_TAG"])
+
+          title = f"Agrypnia {tag}"
+          body = ""
+          existed = False
+
+          view = subprocess.run(
+              ["gh", "release", "view", tag, "-R", repo, "--json", "name,body"],
+              capture_output=True,
+              text=True,
+          )
+          if view.returncode == 0:
+              existed = True
+              data = json.loads(view.stdout)
+              if data.get("name"):
+                  title = data["name"]
+              body = (data.get("body") or "").strip()
+              body = re.sub(r"\n*###\s+SHA-256[\s\S]*$", "", body).rstrip()
+          else:
+              gen = subprocess.run(
+                  [
+                      "gh",
+                      "api",
+                      f"repos/{repo}/releases/generate-notes",
+                      "-f",
+                      f"tag_name={tag}",
+                      "--jq",
+                      ".body",
+                  ],
+                  capture_output=True,
+                  text=True,
+              )
+              if gen.returncode == 0 and gen.stdout.strip():
+                  body = gen.stdout.strip()
+              else:
+                  body = f"## Agrypnia {tag}\n\nUniversal macOS build (`arm64` + `x86_64`)."
+              if "brew " not in body:
+                  body += (
+                      "\n\n### Install or Upgrade via Homebrew\n\n"
+                      "```zsh\n"
+                      "brew install --cask aotianneo/tap/agrypnia\n"
+                      "```"
+                  )
+
+          full_notes = (
+              f"{body}\n\n"
+              "### SHA-256\n"
+              "```text\n"
+              f"{sha}  Agrypnia-{ver}.zip\n"
+              "```\n"
+          )
+          with open("release-notes.md", "w", encoding="utf-8") as fh:
+              fh.write(full_notes)
+
+          if existed:
+              subprocess.run(
+                  ["gh", "release", "delete", tag, "-R", repo, "--yes"],
+                  check=True,
+              )
+              time.sleep(2)
+
+          cmd = [
+              "gh",
+              "release",
+              "create",
+              tag,
+              f"dist/Agrypnia-{ver}.zip",
+              f"dist/Agrypnia-{ver}.zip.sha256",
+              "-R",
+              repo,
+              "--title",
+              title,
+              "--notes-file",
+              "release-notes.md",
+              f"--latest={'true' if is_latest else 'false'}",
+          ]
+          for attempt in range(1, 4):
+              res = subprocess.run(cmd)
+              if res.returncode == 0:
+                  break
+              if attempt == 3:
+                  raise SystemExit(res.returncode)
+              time.sleep(attempt * 3)
+          PY
+
+      - name: Upload latest release metadata
+        if: ${{ matrix.tag == needs.plan.outputs.latest_tag }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-meta-${{ matrix.tag }}
+          path: release-meta/${{ matrix.tag }}.env
+          retention-days: 1
+
+  update-homebrew-tap:
+    needs: [plan, build-and-release]
+    if: ${{ needs.plan.outputs.should_update_tap == 'true' }}
+    runs-on: macos-15
+    steps:
+      - name: Download latest release metadata
+        uses: actions/download-artifact@v4
+        with:
+          name: release-meta-${{ needs.plan.outputs.latest_tag }}
+          path: release-meta
+
+      - name: Ensure latest release flag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LATEST_TAG: ${{ needs.plan.outputs.latest_tag }}
+        run: |
+          gh release edit "${LATEST_TAG}" -R "${GITHUB_REPOSITORY}" --latest
+
+      - name: Checkout Agrypnia main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: agrypnia
+
+      - name: Checkout AotianNeo/homebrew-tap
+        uses: actions/checkout@v4
+        with:
+          repository: AotianNeo/homebrew-tap
+          ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          path: homebrew-tap
+
+      - name: Sync Casks/agrypnia.rb in both repositories
+        env:
+          LATEST_TAG: ${{ needs.plan.outputs.latest_tag }}
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          set -euo pipefail
+          set -a
+          # shellcheck source=/dev/null
+          source "release-meta/${LATEST_TAG}.env"
+          set +a
+          echo "Syncing Homebrew Cask to ${VERSION} (${SHA256})"
+
+          python3 - <<'PY'
+          import os, re
+
+          ver = os.environ["VERSION"]
+          sha = os.environ["SHA256"]
+
+          for path in ("agrypnia/Casks/agrypnia.rb", "homebrew-tap/Casks/agrypnia.rb"):
+              with open(path, "r", encoding="utf-8") as f:
+                  text = f.read()
+              text = re.sub(r'^  version ".*"$', f'  version "{ver}"', text, count=1, flags=re.M)
+              text = re.sub(r'^  sha256 ".*"$', f'  sha256 "{sha}"', text, count=1, flags=re.M)
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(text)
+          PY
+
+          # Keep homebrew-tap Cask definition identical to Agrypnia/Casks/agrypnia.rb
+          cp agrypnia/Casks/agrypnia.rb homebrew-tap/Casks/agrypnia.rb
+
+          brew style agrypnia/Casks/agrypnia.rb homebrew-tap/Casks/agrypnia.rb
+
+          git -C agrypnia config user.name "github-actions[bot]"
+          git -C agrypnia config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git -C agrypnia diff --quiet Casks/agrypnia.rb; then
+            git -C agrypnia add Casks/agrypnia.rb
+            git -C agrypnia commit -m "chore: sync Cask checksum for v${VERSION}"
+            git -C agrypnia push origin main
+          fi
+
+          git -C homebrew-tap config user.name "github-actions[bot]"
+          git -C homebrew-tap config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git -C homebrew-tap diff --quiet Casks/agrypnia.rb; then
+            git -C homebrew-tap add Casks/agrypnia.rb
+            git -C homebrew-tap commit -m "agrypnia ${VERSION}"
+            git -C homebrew-tap push origin main
+          fi
